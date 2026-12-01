@@ -101,6 +101,11 @@ struct Solution
 double wrap(double angle);
 double distance(const Pose & a, const Pose & b);
 Pose advance(const Pose & pose, const VOmega & input, double dt);
+// A pose also stands for the planar frame that lies at it. compose() takes a pose given in such
+// a frame to the frame the frame itself is given in. inverse() gives the pose of that outer
+// frame as it is seen from the frame.
+Pose compose(const Pose & frame, const Pose & pose);
+Pose inverse(const Pose & frame);
 
 // Weights that give the value of a least-squares polynomial at the center of 2 * half_window + 1
 // equally spaced samples.
@@ -112,7 +117,12 @@ public:
   explicit MppiCore(Settings settings);
 
   bool set_wheel_speed_limits(double minimum, double maximum);
+  // Takes a route in the frame of the poses and the costmap that solve() is given.
   void set_route(std::vector<Pose> route);
+  // Places the route in another frame for the solves that follow. The origin is the pose, in
+  // that frame, of the frame the route was set in. The progress along the route, the detour and
+  // the plan are kept, so the frame may move with the robot and be placed before every solve.
+  void place_route(const Pose & origin);
   // Records a command sent to the chassis, zero commands included. Times must not decrease.
   void command_sent(const VOmega & command, double time);
   // Plans from the pose as if the wheels followed a command at once.
@@ -124,7 +134,8 @@ public:
   std::optional<Solution> solve(
     const Pose & pose, const VOmega & measured, const Costmap & costmap, const Timing & timing);
 
-  // Predictions of the latest solve(). They are empty when it returned without sampling.
+  // Predictions of the latest solve(), in the frame it was solved in. They are empty when it
+  // returned without sampling.
   // The optimal trajectory starts at the pose the rollouts started from, which is the solved
   // pose or the one predicted from it, and continues with one pose per step. When every sample
   // was rejected it holds only that first pose.
@@ -203,7 +214,8 @@ private:
 
   Settings settings_;
   std::uint64_t noise_draws_{};
-  std::vector<Pose> route_;
+  std::vector<Pose> recorded_;  // The route in the frame it was set in.
+  std::vector<Pose> route_;  // The route in the frame of the solves.
   std::vector<double> arc_;
   double progress_{};
   // Lateral offsets of the followed route, left positive, at the arcs

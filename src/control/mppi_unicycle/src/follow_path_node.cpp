@@ -2,6 +2,7 @@
 #include "ros_inputs.hpp"
 
 #include <geometry_msgs/msg/pose_stamped.hpp>
+#include <geometry_msgs/msg/transform_stamped.hpp>
 #include <geometry_msgs/msg/twist_stamped.hpp>
 #include <grid_map_msgs/msg/grid_map.hpp>
 #include <grid_map_ros/GridMapRosConverter.hpp>
@@ -32,10 +33,12 @@ using MarkerArray = visualization_msgs::msg::MarkerArray;
 constexpr auto distance_layer = "distance_error";
 
 // The markers disappear this long after the controller stopped publishing them.
-Marker prediction_marker(const rclcpp::Time & stamp, const char * name, int id, double lifetime)
+Marker prediction_marker(
+  const std::string & frame, const rclcpp::Time & stamp, const char * name, int id,
+  double lifetime)
 {
   Marker marker;
-  marker.header.frame_id = "map";
+  marker.header.frame_id = frame;
   marker.header.stamp = stamp;
   marker.ns = name;
   marker.id = id;
@@ -157,6 +160,11 @@ public:
         costmap_topic, 1, [this](const nav_msgs::msg::OccupancyGrid & grid) {
           if (grid_map::GridMapRosConverter::fromOccupancyGrid(grid, "collision_cost", collision_)) {
             collision_received_ = Clock::now();
+            // A costmap in a frame that moves with the robot holds the obstacles as they are
+            // seen from where that frame was at the stamp.
+            collision_time_ = tf2::TimePoint(
+              std::chrono::seconds(grid.header.stamp.sec) +
+              std::chrono::nanoseconds(grid.header.stamp.nanosec));
             warn_about_a_small_costmap();
           } else {
             collision_received_.reset();
@@ -308,17 +316,29 @@ private:
     return core_.set_wheel_speed_limits(minimum, maximum);
   }
 
-  std::optional<Pose> costmap_transform()
+  // The base frame at the given pose in the map, as it is seen from the frame of the collision
+  // costmap at the time the costmap was made for.
+  std::optional<Pose> pose_in_costmap(const Pose & pose)
   {
     if (!collision_sub_ || collision_.getFrameId() == "map") {
-      return Pose{};
+      return pose;
     }
+    geometry_msgs::msg::TransformStamped transform;
     try {
-      return planar_pose(tf_.lookupTransform(collision_.getFrameId(), "map",
-          tf2::TimePointZero).transform);
+      transform = tf_.lookupTransform("map", collision_.getFrameId(), collision_time_);
     } catch (const tf2::TransformException &) {
+      // TF does not reach the stamp of the costmap. The latest pose of its frame is the closest.
+      try {
+        transform = tf_.lookupTransform("map", collision_.getFrameId(), tf2::TimePointZero);
+      } catch (const tf2::TransformException &) {
+        return std::nullopt;
+      }
+    }
+    const auto frame = planar_pose(transform.transform);
+    if (!frame) {
       return std::nullopt;
     }
+    return compose(inverse(*frame), pose);
   }
 
   void publish(VOmega input = {})
@@ -340,27 +360,30 @@ private:
       return;
     }
     // Where the solver expects the robot when its command starts to act. Localization at that
-    // time shows how far the prediction is off.
+    // time shows how far the prediction is off, so this pose is given in the map.
+    const auto first = compose(localization_->pose, optimal.front());
     geometry_msgs::msg::PoseStamped start;
     start.header.frame_id = "map";
     start.header.stamp = start_time;
-    start.pose.position.x = optimal.front().x;
-    start.pose.position.y = optimal.front().y;
-    start.pose.orientation.z = std::sin(0.5 * optimal.front().yaw);
-    start.pose.orientation.w = std::cos(0.5 * optimal.front().yaw);
+    start.pose.position.x = first.x;
+    start.pose.position.y = first.y;
+    start.pose.orientation.z = std::sin(0.5 * first.yaw);
+    start.pose.orientation.w = std::cos(0.5 * first.yaw);
     predicted_pose_->publish(start);
 
     std_msgs::msg::Float32 time;
     time.data = static_cast<float>(core_.calculation_time_ms());
     calculation_time_->publish(time);
 
-    const rclcpp::Time stamp = now();
+    // The trajectories are drawn in the frame they were planned in: the base frame at the
+    // stamp of the pose that the solve started from.
+    const rclcpp::Time stamp = localization_->stamp;
     if (optimal_trajectory_->get_subscription_count() > 0) {
       MarkerArray arrows;
       arrows.markers.reserve(optimal.size() + 1);
       for (const auto & pose : optimal) {
         auto arrow = prediction_marker(
-          stamp, "optimal_trajectory", static_cast<int>(arrows.markers.size()), 0.3);
+          base_, stamp, "optimal_trajectory", static_cast<int>(arrows.markers.size()), 0.3);
         arrow.type = Marker::ARROW;
         arrow.pose.position = marker_point(pose, 0.02);
         arrow.pose.orientation.z = std::sin(0.5 * pose.yaw);
@@ -375,7 +398,7 @@ private:
       // The route as it is followed around obstacles.
       const auto detour = core_.detour();
       if (detour.size() > 1) {
-        auto line = prediction_marker(stamp, "detour", 0, 0.3);
+        auto line = prediction_marker(base_, stamp, "detour", 0, 0.3);
         line.type = Marker::LINE_STRIP;
         line.scale.x = 0.02;
         line.color.r = 1.0f;
@@ -401,11 +424,11 @@ private:
   MarkerArray sampled_markers(const rclcpp::Time & stamp, const Pose & start) const
   {
     const double lifetime = visualization_interval_ + 0.3;
-    auto feasible = prediction_marker(stamp, "sampled_trajectories", 0, lifetime);
+    auto feasible = prediction_marker(base_, stamp, "sampled_trajectories", 0, lifetime);
     feasible.color.g = 0.35f;
     feasible.color.b = 1.0f;
     feasible.color.a = 0.35f;
-    auto rejected = prediction_marker(stamp, "sampled_trajectories", 1, lifetime);
+    auto rejected = prediction_marker(base_, stamp, "sampled_trajectories", 1, lifetime);
     rejected.color.r = 1.0f;
     rejected.color.a = 0.5f;
     const auto & states = core_.sampled_states();
@@ -489,19 +512,26 @@ private:
       wait_for_input("The collision costmap is missing or stale");
       return;
     }
-    const auto to_costmap = costmap_transform();
-    if (!to_costmap) {
+    const auto & pose = localization_->pose;
+    const auto & measured = *localization_->velocity;
+    const auto in_costmap = pose_in_costmap(pose);
+    if (!in_costmap) {
       wait_for_input("TF to the collision costmap frame is unavailable");
       return;
     }
 
-    const auto & pose = localization_->pose;
-    const auto & measured = *localization_->velocity;
-    const double c = std::cos(to_costmap->yaw), s = std::sin(to_costmap->yaw);
-    // The solver calls this from its rollout threads. It only reads the maps.
+    // The solver plans in the base frame as it was at this pose. The robot stands at the origin
+    // of that frame, and the route is placed where it is seen from there.
+    core_.place_route(inverse(pose));
+    const double map_c = std::cos(pose.yaw), map_s = std::sin(pose.yaw);
+    const double c = std::cos(in_costmap->yaw), s = std::sin(in_costmap->yaw);
+    // The solver calls this from its rollout threads with states in the base frame. It only
+    // reads the maps.
     const auto evaluate_cost = [&](const Pose & state) {
         MapCost cost;
-        const grid_map::Position position(state.x, state.y);
+        // The reference costmap is a grid in the map.
+        const grid_map::Position position(
+          pose.x + map_c * state.x - map_s * state.y, pose.y + map_s * state.x + map_c * state.y);
         cost.distance = reference_->isInside(position) ?
           reference_->atPosition(
           distance_layer, position, grid_map::InterpolationMethods::INTER_LINEAR) :
@@ -512,7 +542,7 @@ private:
           for (const double offset : collision_offsets_) {
             const double x = state.x + offset * ahead_x, y = state.y + offset * ahead_y;
             cost.collision = std::max(cost.collision, collision_at(collision_, {
-              to_costmap->x + c * x - s * y, to_costmap->y + s * x + c * y}));
+              in_costmap->x + c * x - s * y, in_costmap->y + s * x + c * y}));
           }
         }
         return cost;
@@ -524,7 +554,7 @@ private:
     const double sent = command_time.seconds();
     const double observed = compensate_pose_age_ ?
       std::clamp(localization_->stamp.seconds(), sent - pose_timeout_, sent) : sent;
-    const auto result = core_.solve(pose, measured, evaluate_cost, Timing{observed, sent});
+    const auto result = core_.solve(Pose{}, measured, evaluate_cost, Timing{observed, sent});
     // With a costmap, no feasible trajectory means that obstacles block the way. The robot
     // stops and waits for them to leave until the stall timeout ends the route.
     const bool blocked = !result && collision_sub_;
@@ -535,7 +565,7 @@ private:
     // An obstacle within the margin of the robot itself is often a bystander, or a part of
     // the robot that the costmap takes for an obstacle.
     const std::string obstruction = !blocked ? "" :
-      std::isfinite(evaluate_cost(pose).collision) ?
+      std::isfinite(evaluate_cost(Pose{}).collision) ?
       "every sampled trajectory runs into an obstacle" :
       "the robot stands within the margin of an obstacle";
     publish_predictions(
@@ -596,6 +626,7 @@ private:
   std::optional<grid_map::GridMap> reference_;
   double outside_reference_distance_{};
   grid_map::GridMap collision_;
+  tf2::TimePoint collision_time_{};  // Stamp of the collision costmap.
   std::optional<Clock::time_point> collision_received_;
   std::optional<DriveState> drive_state_;
   rclcpp::Publisher<geometry_msgs::msg::TwistStamped>::SharedPtr command_;

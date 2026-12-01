@@ -7,6 +7,31 @@ The recorded-route controller takes a `FollowPath` action and a matching
 stale localization or collision data, and loss of route progress. With a
 collision costmap it leads the robot around obstacles on the route.
 
+## Frames
+
+The route of the action is given in `map`. The solver plans in `base_link`
+(`base_frame`):
+
+- Before each solve the node looks up the latest `map → base_link` and places
+  the route in the base frame as it was at the stamp of that transform. The
+  robot stands at the origin of this frame, and the rollouts, the detour and
+  the route they follow are all computed in it.
+- A collision costmap is used in its own frame. For a costmap in `base_link`
+  the node takes the pose of `base_link` at the stamp of the costmap from TF
+  and looks the rollouts up where they lie in that older base frame, so the
+  motion of the robot since the costmap was made does not shift the
+  obstacles. A costmap in `map` or another fixed frame works as before.
+- `/reference_costmap` stays a grid in `map`. Each predicted position is taken
+  to `map` for the lookup, which gives the same distance as a grid that is
+  rebuilt in the base frame for every solve.
+- The route progress, the detour offsets and the plan of the previous solve
+  do not depend on the frame. The solver keeps them while the base frame
+  moves with the robot.
+
+The solver itself has no frame of its own. `MppiCore::set_route()` takes a
+route in the frame of the poses given to `solve()`, and
+`MppiCore::place_route()` moves it to another frame before a solve.
+
 ## Solver
 
 The solver is the MPPI of the original `mppi_3d` package with the state
@@ -74,6 +99,10 @@ state. These parts differ:
 cell of 99 or more, an unknown cell and everything outside the grid are lethal. The other
 costs count as `collision_weight * cost / 100` in every step of a rollout. Without the topic
 the controller does not look for obstacles.
+
+The costmap may be given in `base_link`, with the robot at its center, or in `map`. A costmap
+in a frame that moves with the robot has to carry the stamp of the pose of that frame it was
+made for ([Frames](#frames)). Without that pose on TF the latest one is used.
 
 The original `mppi_3d` read the local costmap of `move_base`, which inflated the obstacles by
 the radius of the robot, and it followed a path that a global planner had already laid around
@@ -153,14 +182,19 @@ that is too low only makes the plan more cautious.
 
 ## Visualization
 
-While a route is followed, the node publishes in the `map` frame:
+While a route is followed, the node publishes:
 
-| Topic | Type | Content |
-| --- | --- | --- |
-| `/mpc/predicted_pose` | `geometry_msgs/msg/PoseStamped` | Pose the rollouts start from, stamped with the time the command reaches the wheels |
-| `/mpc/optimal_traj` | `visualization_msgs/msg/MarkerArray` | Predicted poses of the optimal inputs as red arrows, and the detour that is followed as a yellow line (namespace `detour`) |
-| `/mpc/sampled_traj` | `visualization_msgs/msg/MarkerArray` | Every sampled trajectory: blue for the samples that count, red for the ones rejected on a lethal cell |
-| `/mpc/calc_time` | `std_msgs/msg/Float32` | Duration of the last solve in milliseconds |
+| Topic | Type | Frame | Content |
+| --- | --- | --- | --- |
+| `/mpc/predicted_pose` | `geometry_msgs/msg/PoseStamped` | `map` | Pose the rollouts start from, stamped with the time the command reaches the wheels |
+| `/mpc/optimal_traj` | `visualization_msgs/msg/MarkerArray` | `base_link` | Predicted poses of the optimal inputs as red arrows, and the detour that is followed as a yellow line (namespace `detour`) |
+| `/mpc/sampled_traj` | `visualization_msgs/msg/MarkerArray` | `base_link` | Every sampled trajectory: blue for the samples that count, red for the ones rejected on a lethal cell |
+| `/mpc/calc_time` | `std_msgs/msg/Float32` | | Duration of the last solve in milliseconds |
+
+The markers are given in the base frame the solver planned in. Their stamp is the stamp of the
+`map → base_link` transform the solve started from, so a viewer with `map` as its fixed frame
+draws them where they were planned, and one with `base_link` draws them around the robot. The
+predicted pose is compared with localization at a later time and stays in `map`.
 
 The marker arrays are built only while they have a subscriber.
 
