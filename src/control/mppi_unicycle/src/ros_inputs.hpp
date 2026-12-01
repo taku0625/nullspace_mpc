@@ -1,5 +1,6 @@
 #pragma once
 
+#include "collision_grid.hpp"
 #include "mppi_unicycle/core.hpp"
 
 #include <geometry_msgs/msg/pose.hpp>
@@ -134,16 +135,5 @@ inline std::optional<std::vector<Pose>> path_poses(const nav_msgs::msg::Path & p
     route.push_back(*pose);
   }
   return route;
-}
-
-inline double collision_at(const grid_map::GridMap & map, const grid_map::Position & position)
-{
-  if (map.isInside(position)) {
-    const double cost = map.atPosition("collision_cost", position);
-    if (std::isfinite(cost) && cost >= 0.0 && cost < 99.0) {
-      return cost / 100.0;
-    }
-  }
-  return std::numeric_limits<double>::infinity();
 }
 }  // namespace mppi_unicycle

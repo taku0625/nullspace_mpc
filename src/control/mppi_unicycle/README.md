@@ -5,7 +5,10 @@ The recorded-route controller takes a `FollowPath` action and a matching
 `map → base_link` TF and publishes `geometry_msgs/msg/TwistStamped` to
 `/cmd_vel`. The action server stops the chassis on completion, cancellation,
 stale localization or collision data, and loss of route progress. With a
-collision costmap it leads the robot around obstacles on the route.
+collision costmap it leads the robot around obstacles on the route. The solver
+runs in every control cycle. Where no trajectory keeps clear of the obstacles,
+the command of that cycle is a stop, and the route goes on with the first
+cycle that finds one.
 
 ## Solver
 
@@ -65,15 +68,19 @@ state. These parts differ:
   `(v - wheel_speed_floor) / (track_width / 2)`. When the route ahead is more
   than 45 degrees off the heading, and at the goal yaw, it stops both wheels,
   turns in place and stops again before it drives on.
-- A predicted pose on a lethal or unknown collision cell rejects its sample.
+- A predicted pose on a cell that the robot must not be on rejects its sample.
   Without a collision costmap the action aborts when every sample is rejected.
 
 ## Obstacles
 
-`collision_costmap_topic` names a `nav_msgs/msg/OccupancyGrid` with costs from 0 to 100. A
-cell of 99 or more, an unknown cell and everything outside the grid are lethal. The other
-costs count as `collision_weight * cost / 100` in every step of a rollout. Without the topic
-the controller does not look for obstacles.
+`collision_costmap_topic` names a `nav_msgs/msg/OccupancyGrid`. Without the topic the
+controller does not look for obstacles.
+
+| Cell | Meaning |
+| --- | --- |
+| 0 to 98 | Cost. It counts as `collision_weight * cost / 100` in every step of a rollout |
+| 101 to 127 | Within the margin that is kept around an obstacle. 101 lies at its edge and 127 next to the obstacle |
+| 99, 100, unknown, any other value, outside the grid | Lethal: the body would touch an obstacle from here, or nothing is known |
 
 The original `mppi_3d` read the local costmap of `move_base`, which inflated the obstacles by
 the radius of the robot, and it followed a path that a global planner had already laid around
@@ -100,11 +107,44 @@ them. Here the route is a recording, and nothing replans it. Three parts replace
   as far as the robot can go. Without cost on the route the route is followed as recorded,
   and the commands are the same as without a costmap. Either parameter at zero switches the
   detours off.
-- **Blocked route.** When every sample is rejected, the robot stops and waits for the
-  obstacle to leave. The action aborts with `Obstacles kept the recorded route blocked`
-  when the robot has not moved for `stall_timeout` (8 s). The warning while it waits and the
-  abort message say whether the robot itself stands within the margin of an obstacle or
-  every sampled trajectory runs into one ahead.
+- **Margin.** A robot outside of every margin enters none: a predicted pose in a margin
+  rejects its sample, like one on a lethal cell. A robot that stands within a margin can leave
+  it. Somebody stepped up to it, or stood behind it when the route was started. Its rollouts
+  may pass through a margin where they lie no deeper in it than the robot has been since it
+  came to stand there. Ways that lead away from the obstacle stay open, and ways that lead
+  closer to it are rejected. A pose in a margin costs `collision_weight * (1 + depth)`, more
+  than any cell outside of a margin, so the way out is taken.
+  - The depth runs from 0 at the edge of the margin to 1 next to the obstacle. It is
+    interpolated between the cells, and a position lies in a margin where the interpolated
+    depth is above half of the smallest depth of a cell.
+  - 15 % of the margin are allowed on top of the least depth so far. They cover the scatter of
+    localization and of the cells, and the few millimetres by which a point of the body
+    beside the base frame moves in a turn in place.
+  - Where an obstacle comes closer after that, the robot moves only where every pose lies
+    less deep than the one before. When it stands and the obstacle came closer by more than
+    30 % of the margin, it starts from the depth it has now.
+  - The margin counts as left when the robot has been out of it for 20 solves, one second
+    at the default rate. Until then a pose may lie within the 15 % again, as it does at the
+    edge of a margin.
+  - Driving forward takes the robot away from what is behind it and beside its rear. From an
+    obstacle in front of it the robot cannot back away, so it stands.
+  - A costmap without the values 101 to 127 has no margin that could be left. On a lethal cell
+    the robot does not move.
+  - While the robot stands within a margin it keeps the detour it was following. A new one is
+    planned from outside the margin.
+- **Cost behind the robot.** Cost on the route that falls from the robot on, down to zero,
+  comes from an obstacle behind or beside the robot. The robot leaves it by driving on, so it
+  is no reason for a detour.
+- **Turn in place.** A turn goes on while the poses of the next three prediction steps are
+  ones the robot may be on, by the same rules as the rollouts.
+- **No trajectory.** When every sample is rejected, or the turn in place is, the command of
+  that cycle is a stop. The next cycle solves again from where the robot is, and the robot
+  drives on with the first one that finds a trajectory. Nothing waits and nothing times out
+  for an obstacle. Every 5 s the node warns `No trajectory keeps clear of the obstacles: ...`
+  with the reason: every sampled trajectory runs into an obstacle, the robot stands within a
+  margin and every sampled trajectory leads closer to an obstacle, or the robot stands on a
+  lethal cell. `stall_timeout` (8 s) ends a route only when the robot does not move on
+  commands that would move it.
 
 While a detour is followed, the distance cost refers to the detour instead of the
 `distance_error` layer, and the stops and turns in place refer to it as well. The route

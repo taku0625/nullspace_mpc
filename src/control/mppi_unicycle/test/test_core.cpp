@@ -8,6 +8,7 @@
 #include <deque>
 #include <limits>
 #include <stdexcept>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -77,6 +78,78 @@ Costmap obstacle_costmap(std::vector<std::array<double, 2>> points)
              cost.collision = std::numeric_limits<double>::infinity();
            } else if (distance < lethal_distance + graded_distance) {
              cost.collision = 0.98 * (1.0 - (distance - lethal_distance) / graded_distance);
+           }
+           return cost;
+         };
+}
+
+// The costmap that Misachiya's obstacle_costmap publishes, as the node reads it: cells of
+// 0.05 m that are looked up under two points of the body. A cell that the body would touch an
+// obstacle from is lethal. The cells of the margin around it tell how deep in the margin they
+// lie, which is interpolated between the cells, and the cost falls to zero beyond the margin.
+constexpr double cell_size = 0.05;
+constexpr double contact_distance = 0.19 + 0.7071 * cell_size;
+constexpr double margin_width = 0.10;
+
+double cell_distance(const std::vector<std::array<double, 2>> & points, long column, long row)
+{
+  double closest = std::numeric_limits<double>::infinity();
+  for (const auto & point : points) {
+    closest = std::min(
+      closest, std::hypot(
+        (column + 0.5) * cell_size - point[0], (row + 0.5) * cell_size - point[1]));
+  }
+  return closest;
+}
+
+// Depth of a cell in the margin as the occupancy grid holds it in its levels 101 to 127.
+double cell_depth(const std::vector<std::array<double, 2>> & points, long column, long row)
+{
+  const double beyond = cell_distance(points, column, row) - contact_distance;
+  if (beyond <= 0.0) {
+    return 1.0;
+  }
+  return beyond > margin_width ? 0.0 :
+         (1.0 + std::round(26.0 * (1.0 - beyond / margin_width))) / 27.0;
+}
+
+Costmap margin_costmap(std::vector<std::array<double, 2>> points)
+{
+  return [points = std::move(points)](const Pose & pose) {
+           MapCost cost;
+           bool lethal = false;
+           for (const double along : {-0.01, 0.22}) {
+             const double x = pose.x + along * std::cos(pose.yaw);
+             const double y = pose.y + along * std::sin(pose.yaw);
+             const double distance = cell_distance(
+               points, std::lround(std::floor(x / cell_size)),
+               std::lround(std::floor(y / cell_size)));
+             if (distance <= contact_distance) {
+               lethal = true;
+               continue;
+             }
+             const double u = x / cell_size - 0.5, v = y / cell_size - 0.5;
+             const long column = std::lround(std::floor(u)), row = std::lround(std::floor(v));
+             const double right = u - column, up = v - row;
+             const double depth =
+               (1.0 - right) * (1.0 - up) * cell_depth(points, column, row) +
+               right * (1.0 - up) * cell_depth(points, column + 1, row) +
+               (1.0 - right) * up * cell_depth(points, column, row + 1) +
+               right * up * cell_depth(points, column + 1, row + 1);
+             // A position lies in the margin where the interpolated depth is above half of
+             // the smallest depth of a cell.
+             const double beyond = distance - contact_distance - margin_width;
+             if (beyond <= 0.0 || depth > 0.5 / 27.0) {
+               cost.margin = std::max({cost.margin, depth, 0.5 / 27.0});
+             } else if (beyond < graded_distance) {
+               cost.collision = std::max(cost.collision, 0.98 * (1.0 - beyond / graded_distance));
+             }
+           }
+           if (lethal) {
+             cost.margin = 0.0;
+           }
+           if (lethal || cost.margin > 0.0) {
+             cost.collision = std::numeric_limits<double>::infinity();
            }
            return cost;
          };
@@ -752,6 +825,201 @@ TEST(UnicycleMppi, StopsInFrontOfABlockedRouteAndFollowsItAsRecordedWithoutDetou
     }));
   EXPECT_LT(pose.x, 2.0);
   EXPECT_LT(std::abs(pose.y), 0.2);
+}
+
+TEST(UnicycleMppi, DrivesAwayFromAnObstacleWithinTheMarginBehindIt)
+{
+  // Somebody stands right behind the robot when the route starts.
+  const std::vector<std::array<double, 2>> operator_legs{{-0.30, 0.06}, {-0.33, -0.10}};
+  const auto costmap = margin_costmap(operator_legs);
+  Settings settings;
+  MppiCore controller(settings);
+  const auto route = straight_route(3.0);
+  controller.set_route(route);
+  Pose pose;
+  ASSERT_GT(costmap(pose).margin, 0.0);
+  const double start = obstacle_distance(operator_legs, pose);
+  ASSERT_LT(start, contact_distance + margin_width);
+  double closest = start, widest = 0.0;
+  bool within = true;
+  int left_after = 0, steps = 0;
+  EXPECT_TRUE(drive(controller, pose, 60.0, costmap, [&](const Pose & at, const VOmega & command) {
+      closest = std::min(closest, obstacle_distance(operator_legs, at));
+      widest = std::max(widest, route_error(route, at));
+      // The robot drives forward from the first command on and does not turn back.
+      EXPECT_GE(command.v, 0.0);
+      ++steps;
+      if (within && !(costmap(at).margin > 0.0)) {
+        within = false;
+        left_after = steps;
+      }
+      // Once it has left the margin it stays out of it.
+      EXPECT_TRUE(within || !(costmap(at).margin > 0.0));
+    }));
+  EXPECT_GT(closest, start - 1e-9);
+  EXPECT_FALSE(within);
+  EXPECT_LT(left_after * control_interval, 3.0);
+  EXPECT_LT(widest, 0.05);
+  EXPECT_NEAR(pose.x, 3.0, settings.xy_goal_tolerance);
+
+  // A costmap that does not tell its margin from the cells of the obstacle gives no way out.
+  MppiCore stuck(settings);
+  stuck.set_route(route);
+  const auto plain = obstacle_costmap({{-0.26, 0.03}});
+  ASSERT_FALSE(std::isfinite(plain({}).collision));
+  EXPECT_FALSE(stuck.solve({}, {}, plain));
+}
+
+TEST(UnicycleMppi, StandsWhileEveryWayLeadsDeeperIntoAMarginAndDrivesOnWhenItIsFree)
+{
+  // Somebody stands in front of the robot, within its margin. The robot cannot back away.
+  const std::vector<std::array<double, 2>> bystander{{0.47, 0.03}};
+  const auto costmap = margin_costmap(bystander);
+  Settings settings;
+  MppiCore controller(settings);
+  controller.set_route(straight_route(3.0));
+  Pose pose;
+  ASSERT_GT(costmap(pose).margin, 0.0);
+  for (int cycle = 0; cycle < 40; ++cycle) {
+    EXPECT_FALSE(controller.solve(pose, {}, costmap));
+    EXPECT_TRUE(std::none_of(
+        controller.sample_costs().begin(), controller.sample_costs().end(),
+        [](double cost) {return std::isfinite(cost);}));
+  }
+  // The next solve after the bystander has left drives on. Nothing waits or has to be reset.
+  const auto free = margin_costmap({});
+  const auto result = controller.solve(pose, {}, free);
+  ASSERT_TRUE(result);
+  EXPECT_GT(result->command.v, 0.0);
+  EXPECT_TRUE(drive(controller, pose, 60.0, free, [](const Pose &, const VOmega &) {}));
+}
+
+TEST(UnicycleMppi, ComesNoCloserToAnObstacleWhoseMarginItStandsIn)
+{
+  struct Run
+  {
+    bool reached{};
+    Pose pose;
+    double deepened{};  // Most that the robot lay deeper in the margin than it had been.
+    double approached{};  // Most that the body came closer to the obstacle than at the start.
+    double side{};  // Largest distance from the route, to the left positive.
+  };
+  const auto run = [](const std::array<double, 2> & post) {
+      const std::vector<std::array<double, 2>> points{post};
+      const auto costmap = margin_costmap(points);
+      MppiCore controller(Settings{});
+      controller.set_route(straight_route(3.0));
+      Run run;
+      double least = costmap(run.pose).margin;
+      EXPECT_GT(least, 0.2);
+      const double start = obstacle_distance(points, run.pose);
+      VOmega command;
+      for (double time = 0.0; time < 40.0 && !run.reached; time += control_interval) {
+        // The robot moves where it may and stands where it may not. Either way the next
+        // solve starts from where it is.
+        const auto result = controller.solve(run.pose, command, costmap);
+        run.reached = result && result->goal_reached;
+        command = result ? result->command : VOmega{};
+        run.pose = advance(run.pose, command, control_interval);
+        const auto here = costmap(run.pose);
+        // It is never on a cell of the obstacle.
+        EXPECT_TRUE(std::isfinite(here.collision) || here.margin > 0.0);
+        run.deepened = std::max(run.deepened, here.margin - least);
+        if (here.margin > 0.0) {
+          least = std::min(least, here.margin);
+        }
+        run.approached = std::max(run.approached, start - obstacle_distance(points, run.pose));
+        if (std::abs(run.pose.y) > std::abs(run.side)) {
+          run.side = run.pose.y;
+        }
+      }
+      return run;
+    };
+
+  // An obstacle ahead on the left, within the margin of the front of the robot. Straight
+  // ahead the robot would pass it closer than it is now. It gives way to the right instead,
+  // passes and returns to the route.
+  ASSERT_LT(
+    obstacle_distance({{0.36, 0.25}}, {0.14, 0.0, 0.0}),
+    obstacle_distance({{0.36, 0.25}}, {}) - 0.02);
+  const auto passed = run({0.36, 0.25});
+  EXPECT_TRUE(passed.reached);
+  EXPECT_LT(passed.side, -0.15);
+  EXPECT_LT(passed.deepened, 0.15);
+  EXPECT_LT(passed.approached, 0.015);
+
+  // Further in front of the robot, it gives way as far as that takes it no closer.
+  const auto blocked = run({0.40, 0.22});
+  EXPECT_LT(blocked.side, 0.01);
+  EXPECT_LT(blocked.deepened, 0.15);
+  EXPECT_LT(blocked.approached, 0.015);
+
+  // Straight ahead of it every way leads closer, and the robot does not move.
+  const auto ahead = run({0.45, 0.15});
+  EXPECT_FALSE(ahead.reached);
+  EXPECT_EQ(ahead.pose.x, 0.0);
+  EXPECT_EQ(ahead.pose.yaw, 0.0);
+}
+
+TEST(UnicycleMppi, TurnsInPlaceOnlyWhileTheBodyKeepsClear)
+{
+  // The route leaves to the left, so the robot turns in place first.
+  std::vector<Pose> route;
+  for (int i = 0; i <= 50; ++i) {
+    route.push_back({0.0, 0.04 * i, pi / 2.0});
+  }
+  Settings settings;
+  const auto turn = [&](const Costmap & costmap, Pose & pose) {
+      MppiCore controller(settings);
+      controller.set_route(route);
+      VOmega command;
+      int turning = 0;
+      for (int cycle = 0; cycle < 200; ++cycle) {
+        const auto result = controller.solve(pose, command, costmap);
+        if (!result) {
+          return std::pair{false, turning};
+        }
+        command = result->command;
+        if (command.v > 0.0) {
+          return std::pair{true, turning};
+        }
+        turning += command.omega > 0.0;
+        EXPECT_GE(command.omega, 0.0);
+        pose = advance(pose, command, control_interval);
+      }
+      return std::pair{false, turning};
+    };
+
+  // Somebody behind the robot, within its margin, does not keep it from turning: the rear of
+  // the body stays where it is. Then the robot drives away.
+  Pose pose;
+  const auto behind = margin_costmap({{-0.25, -0.20}});
+  const double depth = behind(pose).margin;
+  ASSERT_GT(depth, 0.0);
+  auto [drove, turned] = turn(behind, pose);
+  EXPECT_TRUE(drove);
+  EXPECT_GT(turned, 10);
+  EXPECT_GT(pose.yaw, pi / 4.0);
+  EXPECT_LT(behind(pose).margin, depth + 0.15);
+
+  // An obstacle that the front of the body would swing into stops the turn before its margin.
+  pose = {};
+  const std::vector<std::array<double, 2>> post{{0.20, 0.50}};
+  const auto beside = margin_costmap(post);
+  ASSERT_TRUE(std::isfinite(beside(pose).collision));
+  ASSERT_GT(beside({0.0, 0.0, 1.2}).margin, 0.0);
+  std::tie(drove, turned) = turn(beside, pose);
+  EXPECT_FALSE(drove);
+  EXPECT_GT(turned, 3);
+  EXPECT_GT(pose.yaw, 0.3);
+  EXPECT_LT(pose.yaw, 1.0);
+  EXPECT_TRUE(std::isfinite(beside(pose).collision));
+
+  // On a cell of an obstacle the robot does not turn at all.
+  pose = {};
+  std::tie(drove, turned) = turn(obstacle_costmap({{-0.20, 0.0}}), pose);
+  EXPECT_FALSE(drove);
+  EXPECT_EQ(turned, 0);
 }
 
 TEST(UnicycleMppi, IgnoresACostmapWithoutCostOnTheRoute)

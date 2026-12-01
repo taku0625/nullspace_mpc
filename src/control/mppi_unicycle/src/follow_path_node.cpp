@@ -155,7 +155,8 @@ public:
       costmap_timeout_ = positive_parameter(*this, "costmap_timeout", 0.5);
       collision_sub_ = create_subscription<nav_msgs::msg::OccupancyGrid>(
         costmap_topic, 1, [this](const nav_msgs::msg::OccupancyGrid & grid) {
-          if (grid_map::GridMapRosConverter::fromOccupancyGrid(grid, "collision_cost", collision_)) {
+          if (grid_map::GridMapRosConverter::fromOccupancyGrid(grid, collision_layer, collision_)) {
+            add_margin_depth(collision_);
             collision_received_ = Clock::now();
             warn_about_a_small_costmap();
           } else {
@@ -507,12 +508,20 @@ private:
           distance_layer, position, grid_map::InterpolationMethods::INTER_LINEAR) :
           outside_reference_distance_;
         if (collision_sub_) {
-          // The largest cost under the points on the body axis counts.
+          // The largest cost under the points on the body axis counts, and the deepest of
+          // them in a margin. With a point on a cell of an obstacle the body is on one.
           const double ahead_x = std::cos(state.yaw), ahead_y = std::sin(state.yaw);
+          bool on_obstacle = false;
           for (const double offset : collision_offsets_) {
             const double x = state.x + offset * ahead_x, y = state.y + offset * ahead_y;
-            cost.collision = std::max(cost.collision, collision_at(collision_, {
-              to_costmap->x + c * x - s * y, to_costmap->y + s * x + c * y}));
+            const MapCost cell = collision_at(
+              collision_, {to_costmap->x + c * x - s * y, to_costmap->y + s * x + c * y});
+            cost.collision = std::max(cost.collision, cell.collision);
+            cost.margin = std::max(cost.margin, cell.margin);
+            on_obstacle = on_obstacle || (!std::isfinite(cell.collision) && !(cell.margin > 0.0));
+          }
+          if (on_obstacle) {
+            cost.margin = 0.0;
           }
         }
         return cost;
@@ -525,8 +534,8 @@ private:
     const double observed = compensate_pose_age_ ?
       std::clamp(localization_->stamp.seconds(), sent - pose_timeout_, sent) : sent;
     const auto result = core_.solve(pose, measured, evaluate_cost, Timing{observed, sent});
-    // With a costmap, no feasible trajectory means that obstacles block the way. The robot
-    // stops and waits for them to leave until the stall timeout ends the route.
+    // With a costmap, no feasible trajectory means that every sampled one runs into an
+    // obstacle. The command of this cycle is then a stop, and the next cycle solves again.
     const bool blocked = !result && collision_sub_;
     if (!result && !blocked) {
       finish("MPPI did not find a feasible trajectory");
@@ -534,10 +543,16 @@ private:
     }
     // An obstacle within the margin of the robot itself is often a bystander, or a part of
     // the robot that the costmap takes for an obstacle.
-    const std::string obstruction = !blocked ? "" :
-      std::isfinite(evaluate_cost(pose).collision) ?
-      "every sampled trajectory runs into an obstacle" :
-      "the robot stands within the margin of an obstacle";
+    std::string obstruction;
+    if (blocked) {
+      const MapCost here = evaluate_cost(pose);
+      obstruction = std::isfinite(here.collision) ?
+        "every sampled trajectory runs into an obstacle" :
+        here.margin > 0.0 ?
+        "the robot stands within the margin of an obstacle, and every sampled trajectory "
+        "leads closer to one" :
+        "the robot stands on a cell of an obstacle";
+    }
     publish_predictions(
       command_time + rclcpp::Duration::from_seconds(settings_.actuator_dead_time));
     if (!fresh_localization() || !fresh_costmap() || !fresh_drive_state()) {
@@ -551,23 +566,24 @@ private:
       return;
     }
 
+    // The stall timeout is for a chassis that does not follow its commands. A robot that
+    // is sent a stop because of an obstacle is not expected to move.
     const auto time = Clock::now();
-    if (!progress_pose_ || distance(pose, *progress_pose_) >= 0.05 ||
+    if (blocked || !progress_pose_ || distance(pose, *progress_pose_) >= 0.05 ||
       std::abs(wrap(pose.yaw - progress_pose_->yaw)) >= 0.15)
     {
       progress_pose_ = pose;
       last_progress_ = time;
     } else if (std::chrono::duration<double>(time - last_progress_).count() > stall_timeout_) {
       const auto reason = drive_state_ ? " (chassis: " + drive_state_->reason + ")" : "";
-      finish(blocked ? "Obstacles kept the recorded route blocked: " + obstruction :
-        "The chassis stopped making progress along the recorded route" + reason);
+      finish("The chassis stopped making progress along the recorded route" + reason);
       return;
     }
 
     if (blocked) {
       RCLCPP_WARN_THROTTLE(
-        get_logger(), *get_clock(), 2000, "Obstacles block the route: %s. Waiting for them to "
-        "leave", obstruction.c_str());
+        get_logger(), *get_clock(), 5000, "No trajectory keeps clear of the obstacles: %s. "
+        "The command is a stop", obstruction.c_str());
     }
     publish(blocked ? VOmega{} : result->command);
     auto feedback = std::make_shared<FollowPath::Feedback>();

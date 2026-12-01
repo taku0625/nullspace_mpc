@@ -29,11 +29,53 @@ constexpr double detour_collision_cost = 2.0;  // For a collision cost of one ha
 constexpr double detour_keep_cost = 0.8;  // For each metre away from the detour of the last solve.
 constexpr double detour_change_cost = 0.5;  // For each metre of offset change between samples.
 constexpr double detour_start_cost = 1.0;  // For each metre between the robot and the start.
+// Steps of the prediction that a turn in place is examined ahead in the costmap.
+constexpr int turn_lookahead_steps = 3;
+// Share of a margin by which a robot within it may lie deeper than it has been. It covers the
+// scatter of localization and of a costmap of cells, and the few millimetres by which a point
+// of the body beside the base frame moves in a turn in place.
+constexpr double margin_tolerance = 0.15;
+// Solves in a row outside of every margin after which a margin counts as left, and the depth
+// that stands for its edge until then.
+constexpr int margin_release_solves = 20;
+constexpr double least_margin = 1e-6;
 
 double square(double value)
 {
   return value * value;
 }
+
+// Collision cost of the poses along a way of the robot, infinite where it must not go.
+class Clearance
+{
+public:
+  // The limit is the deepest that the robot may lie in the margin of an obstacle, zero for a
+  // robot outside of every margin. The depth is the one at the start of the way.
+  Clearance(double limit, double depth)
+  : limit_(limit), depth_(depth)
+  {
+  }
+
+  double cost(const MapCost & map)
+  {
+    if (!(map.margin > 0.0)) {
+      depth_ = 0.0;
+      return map.collision;
+    }
+    // A margin is not entered, and within one the robot comes no closer to the obstacle than
+    // its limit. From deeper than that, where an obstacle came up to the robot, the way leads
+    // out: every pose lies less deep than the one before.
+    if (map.margin > limit_ && map.margin > depth_) {
+      return no_path;
+    }
+    depth_ = std::min(depth_, map.margin);
+    // A cell of a margin costs more than any cell outside of one, so the way out is taken.
+    return 1.0 + map.margin;
+  }
+
+private:
+  double limit_, depth_;
+};
 
 bool finite(const Pose & pose)
 {
@@ -307,6 +349,8 @@ void MppiCore::set_route(std::vector<Pose> route)
     route_.push_back(point);
   }
   progress_ = 0.0;
+  margin_floor_ = 0.0;
+  margin_free_solves_ = 0;
   detour_.clear();
   maneuver_ = Maneuver::drive;
   reset();
@@ -440,14 +484,45 @@ Pose MppiCore::followed_pose(double arc) const
   return pose;
 }
 
-void MppiCore::plan_detour(const Pose & pose, const Costmap & costmap)
+void MppiCore::update_margin(const MapCost & here)
 {
+  if (here.margin > 0.0) {
+    margin_free_solves_ = 0;
+    const bool standing = last_command_.v == 0.0 && last_command_.omega == 0.0;
+    if (!(margin_floor_ > 0.0) || here.margin < margin_floor_ ||
+      (standing && here.margin > margin_floor_ + 2.0 * margin_tolerance))
+    {
+      // The robot came to stand in a margin, because somebody stepped up to it or stood there
+      // when the route was started. Or it has moved out of the margin a little. Or it stands,
+      // and the obstacle came closer by more than localization scatters.
+      margin_floor_ = here.margin;
+    }
+  } else if (margin_floor_ > 0.0) {
+    // At the edge of a margin the next pose may lie a little within it again. The margin
+    // counts as left when the robot has stayed out of it for a while.
+    margin_floor_ = ++margin_free_solves_ < margin_release_solves ? least_margin : 0.0;
+  }
+}
+
+double MppiCore::margin_limit() const
+{
+  return margin_floor_ > 0.0 ? margin_floor_ + margin_tolerance : 0.0;
+}
+
+void MppiCore::plan_detour(const Pose & pose, const Costmap & costmap, bool within_margin)
+{
+  if (!costmap || settings_.detour_range <= 0.0 || settings_.detour_max_offset <= 0.0) {
+    detour_.clear();
+    return;
+  }
+  // Within the margin of an obstacle the robot keeps the way it was following and drives out
+  // of the margin. A detour starts beside the robot, on a cell it may be on.
+  if (within_margin) {
+    return;
+  }
   const auto previous = std::move(detour_);
   const long previous_first = detour_first_;
   detour_.clear();
-  if (!costmap || settings_.detour_range <= 0.0 || settings_.detour_max_offset <= 0.0) {
-    return;
-  }
   // The route ahead of the robot is sampled every detour_spacing, and each sample can move
   // sideways in steps of detour_step.
   const long first = static_cast<long>(progress_ / detour_spacing);
@@ -466,38 +541,58 @@ void MppiCore::plan_detour(const Pose & pose, const Costmap & costmap)
       return previous[index];
     };
 
-  // Without cost on the route and without a detour to return from, the route stays as recorded.
   std::vector<Pose> centers(count);
-  bool obstructed = false;
+  std::vector<double> on_route(count);
   for (std::size_t i = 0; i < count; ++i) {
     centers[i] = pose_at(arc_of(i));
-    obstructed = obstructed || !(costmap(centers[i]).collision <= 0.0) ||
+    // The cells of a margin count by their depth here, above every cost outside of a margin.
+    const auto map = costmap(centers[i]);
+    on_route[i] = map.margin > 0.0 ? 1.0 + map.margin : map.collision;
+  }
+  // Cost that falls along the route from the robot on, down to zero, comes from an obstacle
+  // behind or beside the robot. The robot leaves it by driving on, so it is nothing to go
+  // around, and the samples up to its end are passed free of charge.
+  std::size_t left_behind = 0;
+  while (left_behind + 1 < count && on_route[left_behind + 1] < on_route[left_behind]) {
+    ++left_behind;
+  }
+  if (on_route[left_behind] > 0.0) {
+    left_behind = 0;
+  }
+  // Without cost on the route ahead and without a detour to return from, the route stays as
+  // recorded.
+  bool obstructed = false;
+  for (std::size_t i = 0; i < count; ++i) {
+    obstructed = obstructed || (i >= left_behind && !(on_route[i] <= 0.0)) ||
       before(i).value_or(0.0) != 0.0;
   }
   if (!obstructed || widest < 1) {
     return;
   }
 
-  const auto collision_at = [&](std::size_t i, int k) {
-      const auto & center = centers[i];
-      const double offset = k * detour_step;
-      return costmap(
-        {center.x - offset * std::sin(center.yaw), center.y + offset * std::cos(center.yaw),
-          center.yaw}).collision;
-    };
   // The detour starts beside the robot, at an offset it can get to by moving sideways from
   // where it is. A way that starts behind an obstacle beside the robot is none.
   const double beside = -(pose.x - centers[0].x) * std::sin(centers[0].yaw) +
     (pose.y - centers[0].y) * std::cos(centers[0].yaw);
   const int here = std::clamp(static_cast<int>(std::lround(beside / detour_step)), -widest, widest);
-  int leftmost = widest, rightmost = -widest;
-  if (collision_at(0, here) < 1.0) {
-    for (leftmost = here; leftmost < widest && collision_at(0, leftmost + 1) < 1.0; ++leftmost) {
-    }
-    for (rightmost = here; rightmost > -widest && collision_at(0, rightmost - 1) < 1.0;
-      --rightmost)
-    {
-    }
+  const auto collision_at = [&](std::size_t i, int k) {
+      // The first sample lies at the robot or just behind it. The robot is past that place.
+      if (i == 0 && k == here) {
+        return 0.0;
+      }
+      const auto & center = centers[i];
+      const double offset = k * detour_step;
+      const double collision = costmap(
+        {center.x - offset * std::sin(center.yaw), center.y + offset * std::cos(center.yaw),
+          center.yaw}).collision;
+      return i < left_behind && collision < 1.0 ? 0.0 : collision;
+    };
+  int leftmost, rightmost;
+  for (leftmost = here; leftmost < widest && collision_at(0, leftmost + 1) < 1.0; ++leftmost) {
+  }
+  for (rightmost = here; rightmost > -widest && collision_at(0, rightmost - 1) < 1.0;
+    --rightmost)
+  {
   }
 
   // The cheapest way along the samples. A sample costs its offset in metres, its collision cost
@@ -716,9 +811,8 @@ std::optional<MppiCore::Start> MppiCore::predict(const Pose & pose, const Timing
 
 double MppiCore::stage_cost(
   const Pose & state, double forward_speed, const VOmega & input, const VOmega & previous,
-  const Tracking & tracking, const Costmap & costmap) const
+  const Tracking & tracking, const MapCost & map) const
 {
-  const auto map = costmap ? costmap(state) : MapCost{};
   const auto & goal = route_.back();
   const double goal_distance = distance(state, goal);
 
@@ -768,8 +862,7 @@ double MppiCore::stage_cost(
     cost += settings_.velocity_weight * square(forward_speed * std::cos(heading_error) - speed) +
       settings_.heading_weight * square(heading_error);
   }
-  return cost + settings_.collision_weight * map.collision +
-         settings_.distance_weight *
+  return cost + settings_.distance_weight *
          (tracking.detoured ? route_distance : map.distance.value_or(route_distance)) +
          settings_.control_change_weight[0] * square(input.v - previous.v) +
          settings_.control_change_weight[1] * square(input.omega - previous.omega);
@@ -783,6 +876,7 @@ double MppiCore::rollout(
   Pose state = start.pose;
   Wheels wheels = start.wheels;
   VOmega previous = last_command_;
+  Clearance clearance(margin_limit(), start.margin);
   double cost = 0.0;
   for (int step = 0; step < settings_.prediction_steps; ++step) {
     const auto & input = controls[step];
@@ -798,7 +892,9 @@ double MppiCore::rollout(
     if (states) {
       states[step] = state;
     }
-    cost += stage_cost(state, forward_speed, input, previous, tracking, costmap) +
+    const auto map = costmap ? costmap(state) : MapCost{};
+    cost += stage_cost(state, forward_speed, input, previous, tracking, map) +
+      settings_.collision_weight * clearance.cost(map) +
       input_weight * (nominal_[step].v * input.v / settings_.sigma[0] +
       nominal_[step].omega * input.omega / settings_.sigma[1]);
     previous = input;
@@ -858,7 +954,9 @@ std::optional<Solution> MppiCore::optimize(
     return std::nullopt;
   }
   update_progress(pose);
-  plan_detour(pose, costmap);
+  const MapCost here = costmap ? costmap(pose) : MapCost{};
+  update_margin(here);
+  plan_detour(pose, costmap, here.margin > 0.0);
   const auto & goal = route_.back();
   const bool rotate_only = arc_.back() - progress_ <= 2.0 * settings_.xy_goal_tolerance &&
     distance(pose, goal) <= settings_.xy_goal_tolerance;
@@ -902,12 +1000,26 @@ std::optional<Solution> MppiCore::optimize(
       const double max_turn = settings_.wheel_speed_limit > 0.0 ?
         std::min(settings_.max_angular_speed, settings_.wheel_speed_limit / half_track) :
         settings_.max_angular_speed;
-      if (max_turn < min_turn || (costmap && !std::isfinite(costmap(pose).collision))) {
+      if (max_turn < min_turn) {
         return std::nullopt;
       }
       // The direction is kept for the whole turn so the ESCs can complete acquisition.
-      return Solution{{0.0, turn_direction_ *
-        std::clamp(3.0 * std::abs(error), min_turn, max_turn)}, false};
+      const double rate = turn_direction_ * std::clamp(3.0 * std::abs(error), min_turn, max_turn);
+      if (costmap) {
+        // The body swings around the base frame. The turn goes on while the poses it reaches
+        // next are ones the robot may be on.
+        if (!std::isfinite(here.collision) && !(here.margin > 0.0)) {
+          return std::nullopt;
+        }
+        Clearance clearance(margin_limit(), here.margin);
+        for (int step = 1; step <= turn_lookahead_steps; ++step) {
+          const Pose ahead{pose.x, pose.y, pose.yaw + step * rate * settings_.prediction_step};
+          if (!std::isfinite(clearance.cost(costmap(ahead)))) {
+            return std::nullopt;
+          }
+        }
+      }
+      return Solution{{0.0, rate}, false};
     }
   }
 
@@ -921,6 +1033,9 @@ std::optional<Solution> MppiCore::optimize(
       start = *predicted;
       progress = project(start.pose, progress_);
     }
+  }
+  if (costmap) {
+    start.margin = costmap(start.pose).margin;
   }
   const auto tracking = track(rotate_only, progress);
   const int samples = settings_.samples;

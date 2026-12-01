@@ -85,8 +85,16 @@ struct Timing
 
 struct MapCost
 {
+  // Cost of the cell from 0 to 1. Infinite on a cell the robot must not be on, the cells of a
+  // margin included.
   double collision{};
   std::optional<double> distance;  // Distance to the reference path. Taken from the route if unset.
+  // Depth within the margin that is kept around an obstacle: above 0 at its edge up to 1 next
+  // to the obstacle, and 0 outside of every margin. A robot outside of every margin enters
+  // none. A robot that stands within one moves where it lies no deeper in a margin than it has
+  // been since it came to stand there, which leaves it the way out. Where an obstacle came
+  // closer to it after that, it moves only where every pose lies less deep than the one before.
+  double margin{};
 };
 
 // The solver evaluates the rollouts in parallel and calls this from several threads at once.
@@ -127,7 +135,7 @@ public:
   // Predictions of the latest solve(). They are empty when it returned without sampling.
   // The optimal trajectory starts at the pose the rollouts started from, which is the solved
   // pose or the one predicted from it, and continues with one pose per step. When every sample
-  // was rejected it holds only that first pose.
+  // was rejected it holds only that first pose, and the command of that cycle is a stop.
   const std::vector<Pose> & optimal_trajectory() const;
   // Collision-free sampled trajectories in order of increasing cost.
   std::vector<std::vector<Pose>> elite_trajectories(std::size_t count) const;
@@ -170,6 +178,7 @@ private:
     Pose pose;
     Wheels wheels;
     bool wheels_modelled{};  // The rollouts move the wheels through the actuator response.
+    double margin{};  // Depth of the pose within the margin of an obstacle.
   };
 
   struct SentCommand
@@ -179,7 +188,9 @@ private:
   };
 
   Pose pose_at(double arc) const;
-  void plan_detour(const Pose & pose, const Costmap & costmap);
+  void plan_detour(const Pose & pose, const Costmap & costmap, bool within_margin);
+  void update_margin(const MapCost & here);
+  double margin_limit() const;  // Deepest that a way may pass through a margin. Zero: not at all.
   double detour_offset(double arc) const;
   Pose followed_pose(double arc) const;  // The route pose with the detour applied.
   double project(const Pose & pose, double progress) const;
@@ -190,9 +201,10 @@ private:
   bool wheels_modelled() const;
   VOmega drive(Wheels & wheels, const VOmega & command, double dt) const;
   std::optional<Start> predict(const Pose & pose, const Timing & timing) const;
+  // The cost of a step without its collision cost.
   double stage_cost(
     const Pose & state, double forward_speed, const VOmega & input, const VOmega & previous,
-    const Tracking & tracking, const Costmap & costmap) const;
+    const Tracking & tracking, const MapCost & map) const;
   double rollout(
     const Start & start, const VOmega * controls, Pose * states, const Tracking & tracking,
     const Costmap & costmap) const;
@@ -216,6 +228,10 @@ private:
   double wheel_min_speed_{};
   Maneuver maneuver_{Maneuver::drive};
   double turn_direction_{};
+  // Least depth in the margin of an obstacle that the robot has had since it came to stand in
+  // one, and zero once it has left every margin.
+  double margin_floor_{};
+  int margin_free_solves_{};  // Solves in a row with the robot outside of every margin.
 
   // The sample buffers hold one row of prediction_steps entries per sample.
   std::vector<VOmega> noise_;
