@@ -78,19 +78,6 @@ Pose advance(const Pose & pose, const VOmega & input, double dt)
   };
 }
 
-Pose compose(const Pose & frame, const Pose & pose)
-{
-  const double c = std::cos(frame.yaw), s = std::sin(frame.yaw);
-  return {frame.x + c * pose.x - s * pose.y, frame.y + s * pose.x + c * pose.y,
-    wrap(frame.yaw + pose.yaw)};
-}
-
-Pose inverse(const Pose & frame)
-{
-  const double c = std::cos(frame.yaw), s = std::sin(frame.yaw);
-  return {-c * frame.x - s * frame.y, s * frame.x - c * frame.y, wrap(-frame.yaw)};
-}
-
 namespace
 {
 // Moves the pose with the heading it has halfway through the turn. The mean velocity of a wheel
@@ -319,26 +306,10 @@ void MppiCore::set_route(std::vector<Pose> route)
     arc_.push_back(arc_.empty() ? 0.0 : arc_.back() + span);
     route_.push_back(point);
   }
-  recorded_ = route_;
   progress_ = 0.0;
   detour_.clear();
   maneuver_ = Maneuver::drive;
   reset();
-}
-
-void MppiCore::place_route(const Pose & origin)
-{
-  if (!finite(origin)) {
-    throw std::invalid_argument("The origin of the route frame is not finite");
-  }
-  // A rigid motion keeps the distances along the route, so the arcs stay as they are.
-  const double c = std::cos(origin.yaw), s = std::sin(origin.yaw);
-  for (std::size_t i = 0; i < recorded_.size(); ++i) {
-    const auto & pose = recorded_[i];
-    const double yaw = origin.yaw + pose.yaw;
-    route_[i] = {origin.x + c * pose.x - s * pose.y, origin.y + s * pose.x + c * pose.y,
-      std::abs(yaw) > pi ? wrap(yaw) : yaw};
-  }
 }
 
 Pose MppiCore::pose_at(double arc) const
