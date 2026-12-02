@@ -67,7 +67,8 @@ state. These parts differ:
   floor or faster, which limits the turn rate to
   `(v - wheel_speed_floor) / (track_width / 2)`. When the route ahead is more
   than 45 degrees off the heading, and at the goal yaw, it stops both wheels,
-  turns in place and stops again before it drives on.
+  turns in place and stops again before it drives on. The solves of that time
+  sample no trajectories. [Turn in place](#turn-in-place) describes the turn.
 - A predicted pose on a cell that the robot must not be on rejects its sample.
   Without a collision costmap the action aborts when every sample is rejected.
 
@@ -100,10 +101,11 @@ them. Here the route is a recording, and nothing replans it. Three parts replace
   a costmap. Either parameter at zero switches the detours off.
 - **Margin.** A robot outside of every margin enters none: a predicted pose in a margin
   rejects its sample, like one on a lethal cell. A robot that stands within a margin can leave
-  it. Somebody stepped up to it, or stood behind it when the route was started. Its rollouts
-  may pass through a margin where they lie no deeper in it than the robot has been since it
-  came to stand there. Ways that lead away from the obstacle stay open, and ways that lead
-  closer to it are rejected. A pose in a margin costs `collision_weight * (1 + depth)`, more
+  it. Somebody stepped up to it, or stood behind it when the route was started, or an
+  obstacle came up so close in front of it that it could not stop before the margin. Its
+  rollouts may pass through a margin where they lie no deeper in it than the robot has been
+  since it came to stand there. Ways that lead away from the obstacle stay open, and ways
+  that lead closer to it are rejected. A pose in a margin costs `collision_weight * (1 + depth)`, more
   than any cell outside of a margin, so the way out is taken.
   - The depth runs from 0 at the edge of the margin to 1 next to the obstacle. It is
     interpolated between the cells, and a position lies in a margin where the interpolated
@@ -114,20 +116,27 @@ them. Here the route is a recording, and nothing replans it. Three parts replace
   - Where an obstacle comes closer after that, the robot moves only where every pose lies
     less deep than the one before. When it stands and the obstacle came closer by more than
     30 % of the margin, it starts from the depth it has now.
+  - A robot that is being stopped when it comes into a margin rolls on into it. The depth
+    counts from where it comes to rest, not from where it crossed the edge. Otherwise the
+    15 % would not cover the few centimetres by which a turn in place can bring the front of
+    the body closer to the obstacle before it takes it away.
   - The margin counts as left when the robot has been out of it for 20 solves, one second
     at the default rate. Until then a pose may lie within the 15 % again, as it does at the
     edge of a margin.
   - Driving forward takes the robot away from what is behind it and beside its rear. From an
-    obstacle in front of it the robot cannot back away, so it stands.
+    obstacle in front of it the robot cannot back away. It turns in place, which takes its
+    front away from the obstacle, and leaves the margin on the way that the detour search
+    finds from there. Where the turn would take the body deeper into a margin, it stands.
   - A costmap without the values 101 to 127 has no margin that could be left. On a lethal cell
     the robot does not move.
-  - While the robot stands within a margin it keeps the detour it was following. A new one is
-    planned from outside the margin.
+  - The detour is searched in every solve, also for a robot within a margin. It used to be
+    kept as it was from outside the margin. That detour started where the robot no longer
+    was, and the robot turned towards it and back to the route in turn.
 - **Cost behind the robot.** Cost on the route that falls from the robot on, down to zero,
   comes from an obstacle behind or beside the robot. The robot leaves it by driving on, so it
   is no reason for a detour.
 - **Turn in place.** A turn goes on while the poses of the next three prediction steps are
-  ones the robot may be on, by the same rules as the rollouts.
+  ones the robot may be on, by the same rules as the rollouts. [Turn in place](#turn-in-place)
 - **No trajectory.** When every sample is rejected, or the turn in place is, the command of
   that cycle is a stop. The next cycle solves again from where the robot is, and the robot
   drives on with the first one that finds a trajectory. Nothing waits and nothing times out
@@ -147,14 +156,20 @@ The way around obstacles is searched with D* Lite (S. Koenig and M. Likhachev, "
 AAAI 2002) on a lattice that follows the route.
 
 - **Lattice.** The route has a column of nodes every 0.1 m, and a column has a node every
-  0.05 m across the route, up to `detour_max_offset` on both sides. A node stands for the
-  robot at that place with the heading of the route, and takes its collision cost from the
-  costmap there.
+  0.05 m across the route, up to `detour_max_offset` on both sides.
 - **Steps.** A way leads from a node to the next column, at the same offset or one node
   aside, which gives ramps of 1 in 2. It can also step sideways within a column, and it never
-  leads back along the route. The robot turns in place to follow a step sideways, so such a
-  step counts three times its length. It is taken only where the ramps are blocked, as with
-  an obstacle right in front of the robot.
+  leads back along the route. The robot stops and turns in place before and after steps
+  sideways, so such a step counts 20 times its length. It is taken only where no ramp leads
+  on, as with an obstacle right in front of the robot.
+- **Headings.** The robot drives a step to the next column heading along the route, and a
+  step sideways turned a quarter to that side. A node is looked up in the costmap with each
+  of these three headings and has a weight for each. A step is taken with the weight that the
+  node it enters has for the heading of the step. The robot turns to that heading on the node
+  it leaves, so a step also needs that node to be one the robot may stand on with the
+  heading. With the heading of the route alone, a robot close in front of an obstacle found
+  no way: every node beside it had the front of the body in the margin. Turned to the side,
+  the front points away from the obstacle.
 - **Cost.** A way costs the length of each step times the weight of the node it enters.
   The cheapest way is followed.
 
@@ -165,9 +180,14 @@ AAAI 2002) on a lattice that follows the route.
   | `31 * cost / (1 - cost)` for a collision cost from 0 to 1 | The way passes outside the graded cost when there is room, through the middle of a gap that is too narrow for that, and around a gap that is narrower still |
   | 8 for each metre away from the detour of the solve before | The way keeps the side once chosen while both stay open |
 
-  A node on a lethal cell or within a margin is not entered.
-- **Start.** The way starts at the node beside the robot. Every node after it is one that may
-  be entered, so the way never continues behind a wall the robot is passing.
+  The robot must not stand on a lethal cell, and a robot outside of every margin enters
+  none. For a robot that stands within a margin, a node may lie in a margin as deep as the
+  rollouts may. Its weight is then 2000 at the edge of the margin and 4000 next to the
+  obstacle, above every node outside of a margin, so the way leaves the margin where it can.
+- **Start.** The way starts at the node beside the robot. The robot may take a step with the
+  heading it has, within 45 degrees, from wherever it stands. For a step with another heading
+  it has to turn there first. Every node after the start is one that may be entered, so the
+  way never continues behind a wall the robot is passing.
 - **Range.** The nodes up to `detour_range` ahead of the robot take their cost from the
   costmap in every solve. The lattice is four ranges long. Its nodes behind the examined
   range count as free until the robot gets there, as unknown ground does in D* Lite, so a
@@ -179,14 +199,14 @@ AAAI 2002) on a lattice that follows the route.
   with the first solve that finds cost on the route and ends when the route is free and the
   robot is back on it. A new lattice is laid when the examined range reaches the end of the
   one before. In the test with one obstacle 2 m ahead, the first search works out the cost of
-  about 1300 nodes. While the obstacle stands still, nine solves in ten work out none. With
-  the obstacle seen 4 cm to either side from solve to solve, a solve works out about 170.
+  about 1100 nodes. While the obstacle stands still, nine solves in ten work out none. With
+  the obstacle seen 4 cm to either side from solve to solve, a solve works out about 270.
 - **No way.** Where no way arrives behind the obstacles, the detour leads to the farthest
   sample of the route that the robot can get to. With an obstacle on the route in front of a
   blocked passage, the robot passes the obstacle and stops in front of the passage.
 
 With the default parameters a detour has 41 offsets, and the costmap is looked up at
-41 * 26 nodes in each solve while a detour is searched. `test/test_d_star_lite.cpp` compares
+41 * 26 nodes with three headings each in every solve while a detour is searched. `test/test_d_star_lite.cpp` compares
 the search with Dijkstra's algorithm on random lattices.
 
 The costmap must reach `hypot(detour_range + largest offset of collision_offsets,
@@ -194,6 +214,32 @@ detour_max_offset)` from the robot, or the part of a detour outside it counts as
 node warns when it is smaller. It also warns when `reference_speed` leaves less than
 0.3 rad/s between the wheel speed limit and the wheel speed floor: the robot then has to slow
 down for every turn and steers late around obstacles.
+
+## Turn in place
+
+With a wheel speed floor the robot stops and turns in place when the way ahead lies more
+than 45 degrees off its heading, and at the goal yaw. The way ahead is the route, or the
+detour while one is followed, 0.2 m ahead of the robot.
+
+- The robot is stopped first. When both wheels are slower than half the floor speed, it
+  turns towards the way ahead, at three times the remaining angle in rad/s, between the turn
+  rate of the floor speed and `max_angular_speed`. The direction is kept for the whole turn.
+- The turn ends, with a stop, when the way ahead lies within 22.5 degrees of the heading or
+  the heading has passed it. If it then lies more than 22.5 degrees off, the robot turns
+  again, in the direction that is shorter now.
+- With `wheel_decel_limit` or `wheel_accel_limit` set, the turn rate is also limited to the
+  rate from which the wheels come to rest at the target: `sqrt((a t)^2 + 2 a e) - a t` for
+  the remaining angle `e`, 80 % of the deceleration `a` of the turn that the wheel limit
+  gives, and the time `t` from the pose to the command plus `actuator_dead_time` and
+  `actuator_time_constant`. Without that limit a turn at 1.33 rad/s with wheels that slow
+  down at 0.264 m/s^2 and poses 0.2 s old passed its target by more than 22.5 degrees, the
+  robot turned back, passed it again, and went on turning left and right. Simulated on the
+  slow drive of the tests, one turn of 162 degrees took 7 turns back without the limit and
+  none with it.
+- The solves that stop and turn the robot sample no trajectories. `/mpc/optimal_traj` then
+  holds only the detour, `/mpc/predicted_pose` the measured pose, and the node logs
+  `The way ahead lies more than 45 degrees off the heading: the robot stops and turns in
+  place` when it starts. The detour is searched in these solves as in every other.
 
 ## Actuator response
 
@@ -236,8 +282,8 @@ While a route is followed, the node publishes in the `map` frame:
 
 | Topic | Type | Content |
 | --- | --- | --- |
-| `/mpc/predicted_pose` | `geometry_msgs/msg/PoseStamped` | Pose the rollouts start from, stamped with the time the command reaches the wheels |
-| `/mpc/optimal_traj` | `visualization_msgs/msg/MarkerArray` | Predicted poses of the optimal inputs as red arrows, and the detour that is followed as a yellow line (namespace `detour`) |
+| `/mpc/predicted_pose` | `geometry_msgs/msg/PoseStamped` | Pose the rollouts start from, stamped with the time the command reaches the wheels. While the robot stops for a turn in place and turns, no rollouts start, and it is the measured pose |
+| `/mpc/optimal_traj` | `visualization_msgs/msg/MarkerArray` | Predicted poses of the optimal inputs as red arrows, and the detour that is followed as a yellow line (namespace `detour`). The detour is also published while the robot turns in place |
 | `/mpc/sampled_traj` | `visualization_msgs/msg/MarkerArray` | Every sampled trajectory: blue for the samples that count, red for the ones rejected on a lethal cell |
 | `/mpc/calc_time` | `std_msgs/msg/Float32` | Duration of the last solve in milliseconds |
 

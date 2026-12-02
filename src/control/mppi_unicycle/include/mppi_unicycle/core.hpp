@@ -153,6 +153,9 @@ public:
   // Nodes whose cost the search for that way worked out in the latest solve(). The first
   // search of a detour looks at many, and the ones after it repair what has changed.
   std::size_t detour_expansions() const;
+  // With a wheel speed floor: the robot is being stopped for a turn in place, or turns. The
+  // solves of that time sample no trajectories, and optimal_trajectory() stays empty.
+  bool turning_in_place() const;
   double calculation_time_ms() const;
 
 private:
@@ -203,10 +206,10 @@ private:
   };
 
   Pose pose_at(double arc) const;
-  void plan_detour(const Pose & pose, const Costmap & costmap, bool within_margin);
+  void plan_detour(const Pose & pose, const Costmap & costmap);
   void follow_detour(std::vector<DetourNode> nodes);
   void clear_detour();
-  void update_margin(const MapCost & here);
+  void update_margin(const MapCost & here, const VOmega & measured);
   double margin_limit() const;  // Deepest that a way may pass through a margin. Zero: not at all.
   Pose detour_pose(long sample, int offset) const;
   bool detoured(double from, double to) const;  // The detour leaves the route between the arcs.
@@ -260,6 +263,8 @@ private:
   // one, and zero once it has left every margin.
   double margin_floor_{};
   int margin_free_solves_{};  // Solves in a row with the robot outside of every margin.
+  // The robot came into a margin while it was being stopped, and has not come to rest yet.
+  bool margin_arriving_{};
 
   // The sample buffers hold one row of prediction_steps entries per sample.
   std::vector<VOmega> noise_;

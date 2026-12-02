@@ -43,7 +43,9 @@ void DStarLite::reset(int columns, int rows, int end_row)
   columns_ = columns;
   rows_ = rows;
   end_row_ = end_row;
-  weight_.assign(static_cast<std::size_t>(columns) * rows, 1.0);
+  for (auto & weights : weight_) {
+    weights.assign(static_cast<std::size_t>(columns) * rows, 1.0);
+  }
   searching_ = false;
   changed_.clear();
   way_.clear();
@@ -53,81 +55,101 @@ void DStarLite::reset(int columns, int rows, int end_row)
 void DStarLite::clear()
 {
   columns_ = rows_ = 0;
-  weight_.clear();
+  for (auto & weights : weight_) {
+    weights.clear();
+  }
   searching_ = false;
   changed_.clear();
   way_.clear();
   expansions_ = 0;
 }
 
-void DStarLite::set_weight(int column, int row, double weight)
+void DStarLite::set_weight(int column, int row, Heading heading, double weight)
 {
   if (column < 0 || column >= columns_ || row < 0 || row >= rows_) {
     throw std::out_of_range("The node lies outside the lattice");
   }
-  if (!(weight >= 1.0)) {
-    throw std::invalid_argument("The weight of a node must be 1 or more");
+  if (!(weight >= 1.0) || heading == Heading::none) {
+    throw std::invalid_argument("A node needs a weight of 1 or more for a heading");
   }
   const int node = index(column, row);
-  if (weight_[node] != weight) {
-    weight_[node] = weight;
+  auto & weights = weight_[static_cast<int>(heading)];
+  if (weights[node] != weight) {
+    weights[node] = weight;
     if (searching_) {
       changed_.push_back(node);
     }
   }
 }
 
-double DStarLite::weight(int column, int row) const
+void DStarLite::set_weight(int column, int row, double weight)
 {
-  if (column < 0 || column >= columns_ || row < 0 || row >= rows_) {
+  for (const auto heading : {Heading::along, Heading::up, Heading::down}) {
+    set_weight(column, row, heading, weight);
+  }
+}
+
+double DStarLite::weight(int column, int row, Heading heading) const
+{
+  if (column < 0 || column >= columns_ || row < 0 || row >= rows_ || heading == Heading::none) {
     throw std::out_of_range("The node lies outside the lattice");
   }
-  return weight_[index(column, row)];
+  return weight_[static_cast<int>(heading)][index(column, row)];
 }
 
 int DStarLite::steps_from(int node, Step * steps) const
 {
   const int column = node / rows_, row = node % rows_;
+  const int along = static_cast<int>(Heading::along);
   int count = 0;
   // Where two steps cost the same, the first one here is taken.
   if (column + 1 < columns_) {
-    steps[count++] = {node + rows_, ahead_};
+    steps[count++] = {node + rows_, ahead_, along};
     if (row + 1 < rows_) {
-      steps[count++] = {node + rows_ + 1, diagonal_};
+      steps[count++] = {node + rows_ + 1, diagonal_, along};
     }
     if (row > 0) {
-      steps[count++] = {node + rows_ - 1, diagonal_};
+      steps[count++] = {node + rows_ - 1, diagonal_, along};
     }
   }
   if (row + 1 < rows_) {
-    steps[count++] = {node + 1, sideways_};
+    steps[count++] = {node + 1, sideways_, static_cast<int>(Heading::up)};
   }
   if (row > 0) {
-    steps[count++] = {node - 1, sideways_};
+    steps[count++] = {node - 1, sideways_, static_cast<int>(Heading::down)};
   }
   return count;
 }
 
+// The steps that lead to a node, each with the node it comes from.
 int DStarLite::steps_to(int node, Step * steps) const
 {
   const int column = node / rows_, row = node % rows_;
+  const int along = static_cast<int>(Heading::along);
   int count = 0;
   if (column > 0) {
-    steps[count++] = {node - rows_, ahead_};
+    steps[count++] = {node - rows_, ahead_, along};
     if (row > 0) {
-      steps[count++] = {node - rows_ - 1, diagonal_};
+      steps[count++] = {node - rows_ - 1, diagonal_, along};
     }
     if (row + 1 < rows_) {
-      steps[count++] = {node - rows_ + 1, diagonal_};
+      steps[count++] = {node - rows_ + 1, diagonal_, along};
     }
   }
   if (row > 0) {
-    steps[count++] = {node - 1, sideways_};
+    steps[count++] = {node - 1, sideways_, static_cast<int>(Heading::up)};
   }
   if (row + 1 < rows_) {
-    steps[count++] = {node + 1, sideways_};
+    steps[count++] = {node + 1, sideways_, static_cast<int>(Heading::down)};
   }
   return count;
+}
+
+bool DStarLite::open(int from, const Step & step) const
+{
+  const auto & weights = weight_[step.heading];
+  return weights[step.node] < blocked &&
+         (weights[from] < blocked || (from == start_ && step.heading == start_heading_));
 }
 
 double DStarLite::ending(int node) const
@@ -162,7 +184,7 @@ DStarLite::Key DStarLite::key(int node) const
 
 void DStarLite::start_search()
 {
-  const int nodes = static_cast<int>(weight_.size());
+  const int nodes = this->nodes();
   g_.assign(nodes, unknown);
   rhs_.resize(nodes);
   queued_key_.resize(nodes);
@@ -192,13 +214,16 @@ void DStarLite::push(int node)
 
 void DStarLite::update(int node)
 {
+  if (node / rows_ < start_ / rows_) {
+    return;  // No way from the start leads back to this column.
+  }
   double best = ending(node);
   Step steps[5];
   const int count = steps_from(node, steps);
   for (int i = 0; i < count; ++i) {
-    const double weight = weight_[steps[i].node];
-    if (weight < blocked) {
-      best = std::min(best, steps[i].length * weight + g_[steps[i].node]);
+    if (open(node, steps[i])) {
+      best = std::min(
+        best, steps[i].length * weight_[steps[i].heading][steps[i].node] + g_[steps[i].node]);
     }
   }
   rhs_[node] = best;
@@ -225,7 +250,7 @@ void DStarLite::search()
   expansions_ = 0;
   // The search ends by itself. Should it ever fail to, it starts anew, which looks at every
   // node once at most.
-  std::size_t taken = 0, limit = 100 * weight_.size() + 1000;
+  std::size_t taken = 0, limit = 100 * static_cast<std::size_t>(nodes()) + 1000;
   for (;; ) {
     drop_stale_entries();
     if (queue_.empty() ||
@@ -274,16 +299,20 @@ void DStarLite::trace()
   way_.clear();
   int node = start_;
   // The cost falls with every step, so the way ends. The count is a second guard.
-  for (std::size_t count = 0; count < weight_.size(); ++count) {
+  for (int count = 0; count < nodes(); ++count) {
     way_.push_back({node / rows_, node % rows_});
     double best = ending(node);
     int next = -1;
     Step steps[5];
     const int options = steps_from(node, steps);
     for (int i = 0; i < options; ++i) {
-      const double weight = weight_[steps[i].node];
-      if (weight < blocked && steps[i].length * weight + g_[steps[i].node] < best) {
-        best = steps[i].length * weight + g_[steps[i].node];
+      if (!open(node, steps[i])) {
+        continue;
+      }
+      const double cost =
+        steps[i].length * weight_[steps[i].heading][steps[i].node] + g_[steps[i].node];
+      if (cost < best) {
+        best = cost;
         next = steps[i].node;
       }
     }
@@ -294,14 +323,16 @@ void DStarLite::trace()
   }
 }
 
-bool DStarLite::plan(int column, int row)
+bool DStarLite::plan(int column, int row, Heading heading)
 {
   way_.clear();
   expansions_ = 0;
   if (empty() || column < 0 || column >= columns_ || row < 0 || row >= rows_) {
     return false;
   }
+  const int before = start_, heading_before = start_heading_;
   start_ = index(column, row);
+  start_heading_ = heading == Heading::none ? -1 : static_cast<int>(heading);
   if (!searching_ || column < key_start_ / rows_) {
     start_search();
   } else {
@@ -311,19 +342,25 @@ bool DStarLite::plan(int column, int row)
       km_ += estimate(key_start_, start_);
       key_start_ = start_;
     }
-    // A new weight changes the steps that enter the node, from the nodes before it.
+    if (start_ != before || start_heading_ != heading_before) {
+      // The steps that the robot can take without a turn have changed on both nodes.
+      update(before);
+      update(start_);
+    }
+    // A new weight changes the steps that enter the node and the ones that leave it.
     Step steps[5];
     for (const int node : changed_) {
+      update(node);
       const int count = steps_to(node, steps);
       for (int i = 0; i < count; ++i) {
         update(steps[i].node);
       }
     }
     changed_.clear();
-    if (queue_.size() > 8 * weight_.size() + 64) {
+    if (queue_.size() > 8 * static_cast<std::size_t>(nodes()) + 64) {
       // Too many entries that no longer count. The queue is rebuilt from the waiting nodes.
       queue_.clear();
-      for (int node = 0; node < static_cast<int>(weight_.size()); ++node) {
+      for (int node = 0; node < nodes(); ++node) {
         if (queued_[node]) {
           queue_.push_back({queued_key_[node], node});
         }

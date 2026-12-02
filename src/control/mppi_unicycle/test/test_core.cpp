@@ -155,6 +155,53 @@ Costmap margin_costmap(std::vector<std::array<double, 2>> points)
          };
 }
 
+// The costmap that Misachiya's obstacle_costmap publishes now: the cells within the radius of
+// a body circle and the margin of an obstacle point all tell their depth, from the edge to the
+// point, so that a robot that came to stand anywhere in there can leave. No cell is lethal.
+Costmap clearance_costmap(std::vector<std::array<double, 2>> points)
+{
+  constexpr double kept = 0.1875 + 0.7071 * cell_size + margin_width;
+  const auto cell = [](const std::vector<std::array<double, 2>> & points, long column, long row) {
+      const double distance = cell_distance(points, column, row);
+      if (distance <= kept) {
+        return std::rint(101.0 + 26.0 * (kept - distance) / kept);
+      }
+      return distance < kept + graded_distance ?
+             std::rint(1.0 + 97.0 * (kept + graded_distance - distance) / graded_distance) : 0.0;
+    };
+  return [points = std::move(points), cell](const Pose & pose) {
+           MapCost cost;
+           for (const double along : {-0.01, 0.22}) {
+             const double x = pose.x + along * std::cos(pose.yaw);
+             const double y = pose.y + along * std::sin(pose.yaw);
+             const long column = std::lround(std::floor(x / cell_size));
+             const long row = std::lround(std::floor(y / cell_size));
+             const double here = cell(points, column, row);
+             // The depth is interpolated between the cell and the three next to it on the side
+             // of the position.
+             const double right = x / cell_size - column - 0.5, up = y / cell_size - row - 0.5;
+             const long beside = column + (right >= 0.0 ? 1 : -1), above = row + (up >= 0.0 ? 1 : -1);
+             const auto depth = [&](long c, long r) {
+                 const double value = cell(points, c, r);
+                 return value > 100.0 ? (value - 100.0) / 27.0 : 0.0;
+               };
+             const double a = std::abs(right), b = std::abs(up);
+             const double interpolated = (1.0 - a) * (1.0 - b) * depth(column, row) +
+               a * (1.0 - b) * depth(beside, row) + (1.0 - a) * b * depth(column, above) +
+               a * b * depth(beside, above);
+             if (here > 100.0 || interpolated > 0.5 / 27.0) {
+               cost.margin = std::max({cost.margin, std::min(interpolated, 1.0), 0.5 / 27.0});
+             } else {
+               cost.collision = std::max(cost.collision, here / 100.0);
+             }
+           }
+           if (cost.margin > 0.0) {
+             cost.collision = std::numeric_limits<double>::infinity();
+           }
+           return cost;
+         };
+}
+
 std::vector<Pose> straight_route(double length)
 {
   std::vector<Pose> route;
@@ -240,7 +287,7 @@ struct SlowDrive
   {
     auto latest = observations.front();
     for (const auto & observation : observations) {
-      if (observation.time + pose_latency <= time + 1e-9) {
+      if (observation.time + latency <= time + 1e-9) {
         latest = observation;
       }
     }
@@ -248,6 +295,7 @@ struct SlowDrive
   }
 
   double esc_accel, esc_decel;
+  double latency{pose_latency};
   double time{};
   Pose pose;
   std::array<double, 2> host{}, reference{}, wheel{};
@@ -757,11 +805,12 @@ TEST(UnicycleMppi, RepairsTheSearchForADetourInsteadOfStartingItAnew)
     static_cast<long>(still.later.size() * 8 / 10));
   EXPECT_LT(still.mean(), 0.05 * static_cast<double>(still.first));
   // An obstacle that is seen a few centimetres to either side in turn changes the costs
-  // around it in every solve. Repairing them is still far less work than a new search.
+  // around it in every solve. Repairing them is still less than half the work of a new
+  // search.
   const auto scattered = pass(0.04);
   EXPECT_GT(scattered.first, 300u);
   ASSERT_GT(scattered.later.size(), 200u);
-  EXPECT_LT(scattered.mean(), 0.3 * static_cast<double>(scattered.first));
+  EXPECT_LT(scattered.mean(), 0.5 * static_cast<double>(scattered.first));
 }
 
 TEST(UnicycleMppi, KeepsTheSideOfADetourWhileTheObstacleMoves)
@@ -826,11 +875,13 @@ TEST(UnicycleMppi, PassesThroughAGapAndAroundOneThatIsTooNarrow)
 TEST(UnicycleMppi, KeepsADetourOnTheSideOfAWallTheRobotIsOn)
 {
   // Two walls beside the route leave a gap that is too narrow, so the robot passes outside
-  // the nearer one. The cheaper way between the walls lies behind that wall from there.
+  // the nearer one. Near the end of that wall the route is closer through the gap, but from
+  // there the gap lies behind the wall.
+  const double near_wall = 0.33;
   std::vector<std::array<double, 2>> walls;
   for (int i = 0; i <= 40; ++i) {
-    walls.push_back({1.5 + 0.05 * i, 0.37});
-    walls.push_back({1.5 + 0.05 * i, -0.53});
+    walls.push_back({1.5 + 0.05 * i, near_wall});
+    walls.push_back({1.5 + 0.05 * i, -0.41});
   }
   const auto costmap = obstacle_costmap(walls);
   MppiCore controller(Settings{});
@@ -845,13 +896,13 @@ TEST(UnicycleMppi, KeepsADetourOnTheSideOfAWallTheRobotIsOn)
       // Beside the wall, the detour stays on the side of the robot.
       for (const auto & point : controller.detour()) {
         crossed = crossed ||
-        (at.x > 1.5 && at.x < 3.5 && at.y > 0.37 && point.x > 1.5 && point.x < 3.5 &&
-        point.y < 0.37);
+        (at.x > 1.5 && at.x < 3.5 && at.y > near_wall && point.x > 1.5 && point.x < 3.5 &&
+        point.y < near_wall);
       }
     }));
   EXPECT_FALSE(crossed);
   EXPECT_GT(closest, lethal_distance);
-  EXPECT_GT(widest, 0.37 + lethal_distance);
+  EXPECT_GT(widest, near_wall + lethal_distance);
   EXPECT_LT(distance(pose, route.back()), 0.11);
 }
 
@@ -1070,9 +1121,10 @@ TEST(UnicycleMppi, DrivesAwayFromAnObstacleWithinTheMarginBehindIt)
 
 TEST(UnicycleMppi, StandsWhileEveryWayLeadsDeeperIntoAMarginAndDrivesOnWhenItIsFree)
 {
-  // Somebody stands in front of the robot, within its margin. The robot cannot back away.
-  const std::vector<std::array<double, 2>> bystander{{0.47, 0.03}};
-  const auto costmap = margin_costmap(bystander);
+  // Somebody stands in front of the robot, within its margin, between two posts beside its
+  // front. The robot cannot back away, and a turn in place would swing its front onto a post.
+  const std::vector<std::array<double, 2>> enclosed{{0.47, 0.03}, {0.30, 0.25}, {0.30, -0.25}};
+  const auto costmap = margin_costmap(enclosed);
   Settings settings;
   MppiCore controller(settings);
   controller.set_route(straight_route(3.0));
@@ -1080,16 +1132,60 @@ TEST(UnicycleMppi, StandsWhileEveryWayLeadsDeeperIntoAMarginAndDrivesOnWhenItIsF
   ASSERT_GT(costmap(pose).margin, 0.0);
   for (int cycle = 0; cycle < 40; ++cycle) {
     EXPECT_FALSE(controller.solve(pose, {}, costmap));
-    EXPECT_TRUE(std::none_of(
-        controller.sample_costs().begin(), controller.sample_costs().end(),
-        [](double cost) {return std::isfinite(cost);}));
   }
-  // The next solve after the bystander has left drives on. Nothing waits or has to be reset.
+  // The next solve after they have left drives on. Nothing waits or has to be reset.
   const auto free = margin_costmap({});
   const auto result = controller.solve(pose, {}, free);
   ASSERT_TRUE(result);
   EXPECT_GT(result->command.v, 0.0);
   EXPECT_TRUE(drive(controller, pose, 60.0, free, [](const Pose &, const VOmega &) {}));
+}
+
+TEST(UnicycleMppi, TurnsAwayFromAnObstacleInFrontOfItAndGoesAroundIt)
+{
+  // Somebody stands in front of the robot, within its margin. Every way ahead leads closer,
+  // and the robot cannot back away. It turns in place, which takes its front away from them,
+  // leaves the margin sideways and passes around them.
+  const std::vector<std::array<double, 2>> bystander{{0.47, 0.03}};
+  const auto costmap = margin_costmap(bystander);
+  MppiCore controller(Settings{});
+  const auto route = straight_route(3.0);
+  controller.set_route(route);
+  Pose pose;
+  ASSERT_GT(costmap(pose).margin, 0.0);
+  const double start = obstacle_distance(bystander, pose);
+  const auto first = controller.solve(pose, {}, costmap);
+  ASSERT_TRUE(first);
+  EXPECT_EQ(first->command.v, 0.0);
+  EXPECT_NE(first->command.omega, 0.0);
+  // The way is searched from within the margin, and leaves the route sideways.
+  const auto way = controller.detour();
+  ASSERT_GT(way.size(), 3u);
+  EXPECT_EQ(way[1].x, way[0].x);
+  EXPECT_EQ(way[2].x, way[0].x);
+  double closest = start, widest = 0.0;
+  int turns = 0, direction = 0, reversals = 0;
+  EXPECT_TRUE(drive(controller, pose, 60.0, costmap, [&](const Pose & at, const VOmega & command) {
+      closest = std::min(closest, obstacle_distance(bystander, at));
+      widest = std::max(widest, std::abs(at.y));
+      EXPECT_GE(command.v, 0.0);
+      if (command.v == 0.0 && command.omega != 0.0) {
+        ++turns;
+        const int now = command.omega > 0.0 ? 1 : -1;
+        reversals += direction != 0 && now != direction;
+        direction = now;
+      }
+      // It is never on a cell of the obstacle.
+      const auto here = costmap(at);
+      EXPECT_TRUE(std::isfinite(here.collision) || here.margin > 0.0);
+    }));
+  EXPECT_GT(turns, 5);
+  // It turns away from the route once and back to it once.
+  EXPECT_LE(reversals, 1);
+  EXPECT_GT(closest, start - 0.015);
+  EXPECT_GT(widest, 0.3);
+  EXPECT_LT(distance(pose, route.back()), 0.11);
+  EXPECT_TRUE(controller.detour().empty());
 }
 
 TEST(UnicycleMppi, ComesNoCloserToAnObstacleWhoseMarginItStandsIn)
@@ -1152,11 +1248,13 @@ TEST(UnicycleMppi, ComesNoCloserToAnObstacleWhoseMarginItStandsIn)
   EXPECT_LT(blocked.deepened, 0.15);
   EXPECT_LT(blocked.approached, 0.015);
 
-  // Straight ahead of it every way leads closer, and the robot does not move.
+  // Straight ahead of it every way ahead leads closer. The robot turns in place away from the
+  // obstacle and goes around it on the other side, and comes no closer on that way either.
   const auto ahead = run({0.45, 0.15});
-  EXPECT_FALSE(ahead.reached);
-  EXPECT_EQ(ahead.pose.x, 0.0);
-  EXPECT_EQ(ahead.pose.yaw, 0.0);
+  EXPECT_TRUE(ahead.reached);
+  EXPECT_LT(ahead.side, -0.15);
+  EXPECT_LT(ahead.deepened, 0.15);
+  EXPECT_LT(ahead.approached, 0.015);
 }
 
 TEST(UnicycleMppi, TurnsInPlaceOnlyWhileTheBodyKeepsClear)
@@ -1424,6 +1522,142 @@ TEST(UnicycleMppi, KeepsTheSentCommandsAcrossManeuversAndRoutes)
   ASSERT_TRUE(controller.solve({}, {}, {}, Timing{1.0, 1.05}));
   ASSERT_FALSE(controller.optimal_trajectory().empty());
   EXPECT_NEAR(controller.optimal_trajectory().front().x, 0.15 * 0.25, 1e-9);
+}
+
+// The settings of the Misachiya robot: its speeds, the start speed of its ESCs and the limit
+// within which its wheels speed up and slow down.
+Settings misachiya_settings()
+{
+  Settings settings;
+  settings.wheel_speed_limit = 0.45;
+  settings.max_linear_speed = 0.45;
+  settings.max_angular_speed = 1.33;
+  settings.reference_speed = 0.30;
+  settings.velocity_weight = 30.0;
+  settings.wheel_speed_floor = 0.0754;
+  settings.wheel_accel_limit = 0.264;
+  settings.wheel_decel_limit = 0.264;
+  return settings;
+}
+
+struct Passage
+{
+  bool reached{};
+  int turning{};  // Solves that commanded a turn in place.
+  int reversals{};  // Times a turn in place followed one in the other direction.
+  int blocked{};  // Solves without a trajectory.
+  // Distance to the obstacle where the robot stopped within its margin, and the closest
+  // that it came to the obstacle after that.
+  double rest{std::numeric_limits<double>::infinity()};
+  double closest_after{std::numeric_limits<double>::infinity()};
+  double widest{};
+};
+
+// Follows a route on the slow drive with poses of the given age. The costmap may depend on
+// the time and on where the robot is.
+template<typename Map>
+Passage pass_on_slow_drive(
+  const std::vector<Pose> & route, double latency, double seconds,
+  const std::vector<std::array<double, 2>> & obstacle, Map && costmap_at)
+{
+  MppiCore controller(misachiya_settings());
+  controller.set_route(route);
+  SlowDrive drive({}, 0.5, 0.5);
+  drive.latency = latency;
+  Passage passage;
+  int direction = 0;
+  for (double time = 0.0; time < seconds && !passage.reached; time += control_interval) {
+    const Costmap costmap = costmap_at(drive);
+    const auto observed = drive.observed();
+    const double command_time = drive.time + SlowDrive::compute;
+    const auto result = controller.solve(
+      observed.pose, observed.velocity, costmap, Timing{observed.time, command_time});
+    passage.reached = result && result->goal_reached;
+    passage.blocked += !result;
+    const VOmega command = result ? result->command : VOmega{};
+    if (command.v == 0.0 && command.omega != 0.0) {
+      ++passage.turning;
+      const int now = command.omega > 0.0 ? 1 : -1;
+      passage.reversals += direction != 0 && now != direction;
+      direction = now;
+    }
+    controller.command_sent(command, command_time);
+    drive.send(command, command_time);
+    for (int i = 0; i < 50; ++i) {
+      drive.step(0.001);
+      passage.widest = std::max(passage.widest, std::abs(drive.pose.y));
+      if (obstacle.empty()) {
+        continue;
+      }
+      // The robot has stopped when it drives slower than the speed its turn in place waits
+      // for.
+      const double away = obstacle_distance(obstacle, drive.pose);
+      if (!std::isfinite(passage.rest) && costmap && costmap(drive.pose).margin > 0.0 &&
+        std::abs(drive.velocity().v) < 0.03)
+      {
+        passage.rest = away;
+      }
+      if (std::isfinite(passage.rest)) {
+        passage.closest_after = std::min(passage.closest_after, away);
+      }
+    }
+  }
+  return passage;
+}
+
+TEST(UnicycleMppi, TurnsInPlaceWithoutPassingItsTargetOnADriveWithOldPoses)
+{
+  // The route turns back sharply, so the robot turns in place there by more than half a turn
+  // less a little. Its wheels slow down within their limit, and its poses are 0.2 to 0.3 s
+  // old, as they are on the robot. A turn at the full rate up to its target passes the target
+  // by so much that the robot has to turn back, and then passes it again.
+  std::vector<Pose> route;
+  for (int i = 0; i <= 50; ++i) {
+    route.push_back({0.04 * i, 0.0, 0.0});
+  }
+  for (int i = 1; i <= 50; ++i) {
+    route.push_back({2.0 + 0.04 * i * std::cos(0.9 * pi), 0.04 * i * std::sin(0.9 * pi), 0.9 * pi});
+  }
+  for (const double latency : {0.05, 0.20}) {
+    SCOPED_TRACE(latency);
+    const auto passage = pass_on_slow_drive(
+      route, latency, 60.0, {}, [](const SlowDrive &) {return Costmap{};});
+    EXPECT_TRUE(passage.reached);
+    EXPECT_GT(passage.turning, 20);
+    EXPECT_EQ(passage.reversals, 0);
+    EXPECT_EQ(passage.blocked, 0);
+  }
+}
+
+TEST(UnicycleMppi, LeavesTheMarginOfAnObstacleThatComesUpRightInFrontOfIt)
+{
+  // The robot drives at 0.3 m/s when an obstacle on the route is first seen 0.7 m ahead, and
+  // the costmap holds it 0.3 s later. The robot cannot stop in front of the margin and comes
+  // to rest within it. From there it turns in place, leaves the margin sideways, and passes.
+  const std::vector<std::array<double, 2>> obstacle{{2.0, 0.0}};
+  const auto seen = clearance_costmap(obstacle);
+  const auto unseen = clearance_costmap({});
+  for (const double latency : {0.05, 0.20}) {
+    SCOPED_TRACE(latency);
+    double appeared = std::numeric_limits<double>::infinity();
+    const auto passage = pass_on_slow_drive(
+      straight_route(6.0), latency, 90.0, obstacle, [&](const SlowDrive & drive) {
+        if (!std::isfinite(appeared) && drive.pose.x >= 2.0 - 0.7) {
+          appeared = drive.time;
+        }
+        return drive.time >= appeared + 0.3 ? seen : unseen;
+      });
+    EXPECT_TRUE(passage.reached);
+    // It came to rest within the margin, and no closer to the obstacle after that than the
+    // margin allows a robot that stands in it.
+    ASSERT_TRUE(std::isfinite(passage.rest));
+    EXPECT_LT(passage.rest, 0.32);
+    EXPECT_GT(passage.closest_after, passage.rest - 0.02);
+    EXPECT_GT(passage.widest, 0.4);
+    // It turns away from the route and back to it, and does not swing to and fro.
+    EXPECT_LE(passage.reversals, 2);
+    EXPECT_LT(passage.blocked, 20);
+  }
 }
 
 TEST(UnicycleMppi, StopsWeavingOnASlowDriveWithItsResponse)

@@ -27,18 +27,28 @@ constexpr double detour_spacing = 0.10;  // m between the samples along the rout
 constexpr double detour_step = 0.05;  // m between the offsets a sample can take
 // A way leads on to the next sample at the same offset or one step aside, which gives ramps
 // of 1 in 2. A step sideways at a sample counts as this many times its length. The robot
-// turns in place for it, so it is taken only where the ramps are blocked or cost far more.
-constexpr double detour_sideways_cost = 3.0;
+// stops and turns in place before and after it, so it is taken only where no ramp leads on.
+// At a few times its length, single steps sideways came up on ways that ramps could follow,
+// and each of them stopped the robot.
+constexpr double detour_sideways_cost = 20.0;
+// The robot drives a step to the next sample heading along the route, and a step sideways
+// turned a quarter to that side. A node is looked up in the costmap with each of the three.
+constexpr std::array<double, 3> detour_yaws{0.0, 0.5 * pi, -0.5 * pi};
 // A way costs its length times the weight of each node it enters. The weight is 1, and
 constexpr double detour_offset_cost = 10.0;  // for each metre of offset from the route,
 constexpr double detour_keep_cost = 8.0;  // for each metre away from the detour of the last solve,
 constexpr double detour_collision_cost = 31.0;  // and for a collision cost of one half.
+// Within the margin of an obstacle, where a way may lead for a robot that stands in one: this
+// at its edge and twice this next to the obstacle, above every node outside of a margin.
+constexpr double detour_margin_cost = 2000.0;
 // Length of the lattice in detour ranges. Behind the examined range its nodes count as free
 // until the robot gets there, and a new lattice is laid when the range reaches its end.
 constexpr double detour_lattice_ranges = 4.0;
 constexpr int no_offset = INT_MIN;
 // Steps of the prediction that a turn in place is examined ahead in the costmap.
 constexpr int turn_lookahead_steps = 3;
+// Share of the deceleration limit of the wheels that a turn in place plans to slow down with.
+constexpr double turn_braking_share = 0.8;
 // Share of a margin by which a robot within it may lie deeper than it has been. It covers the
 // scatter of localization and of a costmap of cells, and the few millimetres by which a point
 // of the body beside the base frame moves in a turn in place.
@@ -361,6 +371,7 @@ void MppiCore::set_route(std::vector<Pose> route)
   progress_ = 0.0;
   margin_floor_ = 0.0;
   margin_free_solves_ = 0;
+  margin_arriving_ = false;
   clear_detour();
   maneuver_ = Maneuver::drive;
   reset();
@@ -559,18 +570,30 @@ void MppiCore::clear_detour()
   detour_search_.clear();
 }
 
-void MppiCore::update_margin(const MapCost & here)
+void MppiCore::update_margin(const MapCost & here, const VOmega & measured)
 {
   if (here.margin > 0.0) {
     margin_free_solves_ = 0;
     const bool standing = last_command_.v == 0.0 && last_command_.omega == 0.0;
+    const double creep = std::max(0.5 * wheel_min_speed_, 0.02);
+    const bool at_rest = std::abs(measured.v) <= creep &&
+      0.5 * settings_.track_width * std::abs(measured.omega) <= creep;
+    if (!(margin_floor_ > 0.0)) {
+      margin_arriving_ = true;
+    }
     if (!(margin_floor_ > 0.0) || here.margin < margin_floor_ ||
-      (standing && here.margin > margin_floor_ + 2.0 * margin_tolerance))
+      (standing && here.margin > margin_floor_ + 2.0 * margin_tolerance) ||
+      (standing && margin_arriving_ && here.margin > margin_floor_))
     {
       // The robot came to stand in a margin, because somebody stepped up to it or stood there
       // when the route was started. Or it has moved out of the margin a little. Or it stands,
-      // and the obstacle came closer by more than localization scatters.
+      // and the obstacle came closer by more than localization scatters. Or an obstacle came
+      // up in front of it, and it is still rolling into the margin while it stops: the depth
+      // counts from where it comes to rest.
       margin_floor_ = here.margin;
+    }
+    if (!standing || at_rest) {
+      margin_arriving_ = false;
     }
   } else if (margin_floor_ > 0.0) {
     // At the edge of a margin the next pose may lie a little within it again. The margin
@@ -584,16 +607,11 @@ double MppiCore::margin_limit() const
   return margin_floor_ > 0.0 ? margin_floor_ + margin_tolerance : 0.0;
 }
 
-void MppiCore::plan_detour(const Pose & pose, const Costmap & costmap, bool within_margin)
+void MppiCore::plan_detour(const Pose & pose, const Costmap & costmap)
 {
   detour_expansions_ = 0;
   if (!costmap || settings_.detour_range <= 0.0 || settings_.detour_max_offset <= 0.0) {
     clear_detour();
-    return;
-  }
-  // Within the margin of an obstacle the robot keeps the way it was following and drives out
-  // of the margin. A detour starts beside the robot, on a cell it may be on.
-  if (within_margin) {
     return;
   }
   // The route ahead of the robot is sampled every detour_spacing, and each sample can move
@@ -652,16 +670,17 @@ void MppiCore::plan_detour(const Pose & pose, const Costmap & costmap, bool with
   }
   const long lattice_last = lattice_first_ + detour_search_.columns() - 1;
 
-  // The collision cost of every node in the examined range. The costmap may be called from
-  // several threads at once.
-  std::vector<double> collision(count * width);
+  // What the costmap holds for the robot on every node of the examined range, with each of
+  // these yaws. The costmap may be called from several threads at once.
+  const long yaws = static_cast<long>(detour_yaws.size());
+  std::vector<MapCost> maps(count * width * yaws);
   #pragma omp parallel for schedule(static)
-  for (long index = 0; index < static_cast<long>(collision.size()); ++index) {
-    const auto & center = centers[index / width];
-    const double offset = (index % width - widest) * detour_step;
-    collision[index] = costmap(
+  for (long index = 0; index < static_cast<long>(maps.size()); ++index) {
+    const auto & center = centers[index / (width * yaws)];
+    const double offset = (index / yaws % width - widest) * detour_step;
+    maps[index] = costmap(
       {center.x - offset * std::sin(center.yaw), center.y + offset * std::cos(center.yaw),
-        center.yaw}).collision;
+        center.yaw + detour_yaws[index % yaws]});
   }
   // The offset that the detour of the last solve had at each sample, where it had one.
   std::vector<int> kept(lattice_last - first + 1, no_offset);
@@ -670,38 +689,60 @@ void MppiCore::plan_detour(const Pose & pose, const Costmap & costmap, bool with
       kept[node.sample - first] = node.offset;
     }
   }
-  // The weight of a node: its offset, its collision cost on a scale that rises steeply towards
-  // an obstacle, and its distance from the last detour, which keeps the side once chosen. A
-  // lethal node is not entered. D* Lite repairs its search where a weight has changed.
-  for (long sample = first; sample <= lattice_last; ++sample) {
-    const auto i = static_cast<std::size_t>(sample - first);
-    for (int k = -widest; k <= widest; ++k) {
-      // Behind the examined range nothing is known yet, and the nodes count as free.
-      double cost = i < count ? std::max(collision[i * width + k + widest], 0.0) : 0.0;
+  // What a pose adds to the weight of its node: its collision cost on a scale that rises
+  // steeply towards an obstacle. The robot must not stand on a lethal cell, and a robot
+  // outside of every margin enters none. A robot that stands within one may be where it lies
+  // no deeper in a margin than the rollouts may, at a weight that leads the way out of the
+  // margin.
+  const double deepest = margin_limit();
+  const auto added = [&](std::size_t i, int k, long yaw) {
+      double cost = std::max(maps[(i * width + k + widest) * yaws + yaw].collision, 0.0);
+      const double margin = maps[(i * width + k + widest) * yaws + yaw].margin;
       if (i < left_behind && cost < 1.0) {
         cost = 0.0;
       }
-      double weight = DStarLite::blocked;
       if (cost < 1.0) {
-        const double offset = k * detour_step;
-        weight = 1.0 + detour_offset_cost * std::abs(offset) +
-          detour_collision_cost * cost / (1.0 - cost);
-        if (kept[i] != no_offset) {
-          weight += detour_keep_cost * std::abs(offset - kept[i] * detour_step);
-        }
+        return detour_collision_cost * cost / (1.0 - cost);
       }
-      detour_search_.set_weight(static_cast<int>(sample - lattice_first_), k + widest, weight);
+      return margin > 0.0 && margin <= deepest ?
+             detour_margin_cost * (1.0 + margin) : DStarLite::blocked;
+    };
+  // The weight of a node for a heading: the offset of the node, its distance from the last
+  // detour, which keeps the side once chosen, and what its pose adds. D* Lite repairs its
+  // search where a weight has changed.
+  for (long sample = first; sample <= lattice_last; ++sample) {
+    const auto i = static_cast<std::size_t>(sample - first);
+    for (int k = -widest; k <= widest; ++k) {
+      const double offset = k * detour_step;
+      double free = 1.0 + detour_offset_cost * std::abs(offset);
+      if (kept[i] != no_offset) {
+        free += detour_keep_cost * std::abs(offset - kept[i] * detour_step);
+      }
+      // Behind the examined range nothing is known yet, and the nodes count as free.
+      const bool known = i < count;
+      const int column = static_cast<int>(sample - lattice_first_);
+      for (long yaw = 0; yaw < yaws; ++yaw) {
+        detour_search_.set_weight(
+          column, k + widest, static_cast<DStarLite::Heading>(yaw),
+          free + (known ? added(i, k, yaw) : 0.0));
+      }
     }
   }
 
-  // The way starts at the node beside the robot. The search does not ask for the weight of
-  // that node: the robot is there. Every other node of the way is one that may be entered,
-  // so the way never continues behind a wall the robot is passing. Where every way is
-  // blocked, it leads as far as the robot can get.
+  // The way starts at the node beside the robot. The search does not ask whether the robot
+  // may be there with the heading it has: it is. To take a step with another heading the
+  // robot has to turn there first, and to turn on every later node where the heading of the
+  // way changes, so these nodes are ones it may stand on with both. Every node of the way is
+  // one that may be entered, so the way never continues behind a wall the robot is passing.
+  // Where every way is blocked, it leads as far as the robot can get.
   const double beside = -(pose.x - centers[0].x) * std::sin(centers[0].yaw) +
     (pose.y - centers[0].y) * std::cos(centers[0].yaw);
   const int here = std::clamp(static_cast<int>(std::lround(beside / detour_step)), -widest, widest);
-  detour_search_.plan(static_cast<int>(first - lattice_first_), here + widest);
+  const double facing = wrap(pose.yaw - centers[0].yaw);
+  const auto heading = std::abs(facing) <= 0.25 * pi ? DStarLite::Heading::along :
+    std::abs(facing) >= 0.75 * pi ? DStarLite::Heading::none :
+    facing > 0.0 ? DStarLite::Heading::up : DStarLite::Heading::down;
+  detour_search_.plan(static_cast<int>(first - lattice_first_), here + widest, heading);
   detour_expansions_ = detour_search_.expansions();
   std::vector<DetourNode> nodes;
   bool beside_route = false;
@@ -999,8 +1040,8 @@ std::optional<Solution> MppiCore::optimize(
   }
   update_progress(pose);
   const MapCost here = costmap ? costmap(pose) : MapCost{};
-  update_margin(here);
-  plan_detour(pose, costmap, here.margin > 0.0);
+  update_margin(here, measured);
+  plan_detour(pose, costmap);
   const auto & goal = route_.back();
   const bool rotate_only = arc_.back() - progress_ <= 2.0 * settings_.xy_goal_tolerance &&
     distance(pose, goal) <= settings_.xy_goal_tolerance;
@@ -1047,8 +1088,24 @@ std::optional<Solution> MppiCore::optimize(
       if (max_turn < min_turn) {
         return std::nullopt;
       }
+      // The wheels slow down within their limit, and the robot has turned on since the pose
+      // was measured. The turn slows down early enough to come to rest at its target with
+      // both. At the full rate the robot passes the target by more than the turn allows,
+      // turns back, passes it again, and goes on like that.
+      double fastest = max_turn;
+      const double wheel_decel = settings_.wheel_decel_limit > 0.0 ?
+        settings_.wheel_decel_limit : settings_.wheel_accel_limit;
+      if (wheel_decel > 0.0) {
+        const double decel = turn_braking_share * wheel_decel / half_track;
+        double delay = settings_.actuator_dead_time + settings_.actuator_time_constant;
+        if (timing && std::isfinite(timing->pose_time) && std::isfinite(timing->command_time)) {
+          delay += std::clamp(timing->command_time - timing->pose_time, 0.0, max_pose_age);
+        }
+        fastest = std::sqrt(square(decel * delay) + 2.0 * decel * std::abs(error)) - decel * delay;
+      }
       // The direction is kept for the whole turn so the ESCs can complete acquisition.
-      const double rate = turn_direction_ * std::clamp(3.0 * std::abs(error), min_turn, max_turn);
+      const double rate = turn_direction_ *
+        std::clamp(std::min(3.0 * std::abs(error), fastest), min_turn, max_turn);
       if (costmap) {
         // The body swings around the base frame. The turn goes on while the poses it reaches
         // next are ones the robot may be on.
@@ -1192,6 +1249,11 @@ const std::vector<Pose> & MppiCore::detour() const
 std::size_t MppiCore::detour_expansions() const
 {
   return detour_expansions_;
+}
+
+bool MppiCore::turning_in_place() const
+{
+  return maneuver_ != Maneuver::drive;
 }
 
 double MppiCore::calculation_time_ms() const

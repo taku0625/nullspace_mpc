@@ -334,26 +334,22 @@ private:
     core_.command_sent(input, rclcpp::Time(command.header.stamp).seconds());
   }
 
-  void publish_predictions(const rclcpp::Time & start_time)
+  void publish_predictions(const rclcpp::Time & start_time, const Pose & measured)
   {
     const auto & optimal = core_.optimal_trajectory();
-    if (optimal.empty()) {
-      return;
-    }
     // Where the solver expects the robot when its command starts to act. Localization at that
-    // time shows how far the prediction is off.
+    // time shows how far the prediction is off. While the robot stops for a turn in place and
+    // turns, the solver samples no trajectories and predicts nothing, and the pose is the
+    // measured one.
+    const Pose & from = optimal.empty() ? measured : optimal.front();
     geometry_msgs::msg::PoseStamped start;
     start.header.frame_id = "map";
     start.header.stamp = start_time;
-    start.pose.position.x = optimal.front().x;
-    start.pose.position.y = optimal.front().y;
-    start.pose.orientation.z = std::sin(0.5 * optimal.front().yaw);
-    start.pose.orientation.w = std::cos(0.5 * optimal.front().yaw);
+    start.pose.position.x = from.x;
+    start.pose.position.y = from.y;
+    start.pose.orientation.z = std::sin(0.5 * from.yaw);
+    start.pose.orientation.w = std::cos(0.5 * from.yaw);
     predicted_pose_->publish(start);
-
-    std_msgs::msg::Float32 time;
-    time.data = static_cast<float>(core_.calculation_time_ms());
-    calculation_time_->publish(time);
 
     const rclcpp::Time stamp = now();
     if (optimal_trajectory_->get_subscription_count() > 0) {
@@ -373,7 +369,8 @@ private:
         arrow.color.a = 1.0f;
         arrows.markers.push_back(arrow);
       }
-      // The way that is followed around obstacles instead of the route.
+      // The way that is followed around obstacles instead of the route. It is searched in
+      // every solve, also in the ones that turn the robot in place.
       const auto & detour = core_.detour();
       if (detour.size() > 1) {
         auto line = prediction_marker(stamp, "detour", 0, 0.3);
@@ -387,8 +384,17 @@ private:
         }
         arrows.markers.push_back(line);
       }
-      optimal_trajectory_->publish(arrows);
+      if (!arrows.markers.empty()) {
+        optimal_trajectory_->publish(arrows);
+      }
     }
+    if (optimal.empty()) {
+      return;
+    }
+
+    std_msgs::msg::Float32 time;
+    time.data = static_cast<float>(core_.calculation_time_ms());
+    calculation_time_->publish(time);
 
     const auto elapsed = std::chrono::duration<double>(Clock::now() - samples_published_).count();
     if (sampled_trajectories_->get_subscription_count() > 0 && elapsed >= visualization_interval_) {
@@ -554,7 +560,16 @@ private:
         "the robot stands on a cell of an obstacle";
     }
     publish_predictions(
-      command_time + rclcpp::Duration::from_seconds(settings_.actuator_dead_time));
+      command_time + rclcpp::Duration::from_seconds(settings_.actuator_dead_time), pose);
+    if (core_.turning_in_place() != turning_in_place_) {
+      turning_in_place_ = core_.turning_in_place();
+      if (turning_in_place_) {
+        RCLCPP_INFO_THROTTLE(
+          get_logger(), *get_clock(), 2000, "The way ahead lies more than 45 degrees off the "
+          "heading: the robot stops and turns in place. No trajectories are sampled until it "
+          "drives on");
+      }
+    }
     if (!fresh_localization() || !fresh_costmap() || !fresh_drive_state()) {
       finish("A navigation input expired during optimization");
       return;
@@ -608,6 +623,7 @@ private:
   Pose end_;
   std::optional<Localization> localization_;
   std::optional<Pose> progress_pose_;
+  bool turning_in_place_{};
   Clock::time_point started_, last_progress_, samples_published_;
   std::optional<grid_map::GridMap> reference_;
   double outside_reference_distance_{};
