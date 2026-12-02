@@ -88,6 +88,10 @@ struct MapCost
   // been since it came to stand there, which leaves it the way out. Where an obstacle came
   // closer to it after that, it moves only where every pose lies less deep than the one before.
   double margin{};
+  // Reference direction from the ref_yaw layer, in radians. Unset uses the route lookahead
+  // when no reference grid is supplied. A non-finite value omits the direction costs where
+  // the reference grid is outside its bounds or has no defined direction.
+  std::optional<double> ref_yaw;
 };
 
 // The solver evaluates the rollouts in parallel and calls this from several threads at once.

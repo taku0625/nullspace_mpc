@@ -50,11 +50,12 @@ direction, the heading error to it, the distance to the path read from the
 change of the inputs. The terminal cost is the squared distance to the goal
 state. These parts differ:
 
-- The reference direction points from the predicted pose to the route
-  `2 * xy_goal_tolerance` ahead of its nearest route point, in path order. The
-  `ref_yaw` layer holds the direction of the nearest segment of the whole
-  recording. It is ambiguous where the recording passes a place twice, and it
-  jumps at a corner recorded as a turn in place, where a unicycle would stop.
+- As in the original Nullspace MPC, each predicted pose reads the reference direction from
+  the `ref_yaw` layer using nearest-cell interpolation. The heading error is wrapped to
+  `[-pi, pi]`. The velocity term uses `v * cos(yaw - ref_yaw)` for the unicycle, which has no
+  lateral velocity, and the heading term uses the squared error to `ref_yaw`. Undefined yaw
+  cells and positions outside the grid contribute neither of these two terms. The core's
+  standalone API keeps its route lookahead fallback when no yaw grid is supplied.
 - The goal state of the terminal cost is the route position that the reference
   speed reaches within the horizon. Near the end of the route it is the goal.
 - Within `xy_goal_tolerance` of the goal the heading error refers to the goal
@@ -129,9 +130,10 @@ The collision checks account for the body and the margin around obstacles:
   lethal cell. `stall_timeout` (8 s) ends a route only when the robot does not move on
   commands that would move it.
 
-The distance cost always refers to the `distance_error` layer (or to the recorded route
-when that layer is unavailable). The heading, terminal target, progress and stops also follow
-the recorded route.
+The distance cost refers to the `distance_error` layer, and the velocity and heading costs
+refer to the `ref_yaw` layer, both evaluated at each predicted pose. The terminal target,
+progress, stops and ESC turns in place follow the recorded route. At the goal the requested
+goal yaw takes precedence over `ref_yaw` so the unicycle can complete its final turn.
 
 The costmap must contain the predicted poses and every point of `collision_offsets`; a pose
 outside it counts as blocked. The node warns when `reference_speed` leaves less than

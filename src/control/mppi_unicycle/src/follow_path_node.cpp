@@ -1,4 +1,5 @@
 #include "mppi_unicycle/action/follow_path.hpp"
+#include "reference_grid.hpp"
 #include "ros_inputs.hpp"
 
 #include <geometry_msgs/msg/pose_stamped.hpp>
@@ -29,7 +30,6 @@ using Clock = std::chrono::steady_clock;
 using DriveState = misachiya_drive::msg::DriveState;
 using Marker = visualization_msgs::msg::Marker;
 using MarkerArray = visualization_msgs::msg::MarkerArray;
-constexpr auto distance_layer = "distance_error";
 
 // The markers disappear this long after the controller stopped publishing them.
 Marker prediction_marker(const rclcpp::Time & stamp, const char * name, int id, double lifetime)
@@ -134,7 +134,7 @@ public:
         grid_map::GridMap map;
         if (message.header.frame_id == "map" &&
           grid_map::GridMapRosConverter::fromMessage(message, map) &&
-          map.exists(distance_layer) && (map.getSize() > 0).all())
+          map.exists(distance_layer) && map.exists(yaw_layer) && (map.getSize() > 0).all())
         {
           outside_reference_distance_ = map[distance_layer].maxCoeff();
           reference_ = std::move(map);
@@ -470,12 +470,8 @@ private:
     const double c = std::cos(to_costmap->yaw), s = std::sin(to_costmap->yaw);
     // The solver calls this from its rollout threads. It only reads the maps.
     const auto evaluate_cost = [&](const Pose & state) {
-        MapCost cost;
         const grid_map::Position position(state.x, state.y);
-        cost.distance = reference_->isInside(position) ?
-          reference_->atPosition(
-          distance_layer, position, grid_map::InterpolationMethods::INTER_LINEAR) :
-          outside_reference_distance_;
+        MapCost cost = reference_at(*reference_, position, outside_reference_distance_);
         if (collision_sub_) {
           // The largest cost under the points on the body axis counts, and the deepest of
           // them in a margin. With a point on a cell of an obstacle the body is on one.

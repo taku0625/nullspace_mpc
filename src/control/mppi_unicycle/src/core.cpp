@@ -635,15 +635,17 @@ double MppiCore::stage_cost(
     // A unicycle cannot correct its heading after it stops, so it turns to the goal yaw here.
     cost += settings_.heading_weight * square(wrap(state.yaw - goal.yaw));
   } else {
-    // The reference direction points at the route ahead. It follows the order of the route where
-    // the recording passes the same place twice, and it turns gradually before a corner
-    // recorded as a turn in place, where the direction of the nearest segment would jump.
-    const double yaw = distance(state, ahead) > 1e-6 ?
-      std::atan2(ahead.y - state.y, ahead.x - state.x) : ahead.yaw;
-    const double heading_error = wrap(state.yaw - yaw);
-    const double speed = std::min(settings_.reference_speed, settings_.max_linear_speed);
-    cost += settings_.velocity_weight * square(forward_speed * std::cos(heading_error) - speed) +
-      settings_.heading_weight * square(heading_error);
+    // As in the original Nullspace MPC, ref_yaw gives both the direction of the reference
+    // velocity and the yaw to align with. A unicycle has no lateral velocity, so the aligned
+    // component is v * cos(yaw - ref_yaw). Without a grid, keep the route lookahead fallback.
+    const double yaw = map.ref_yaw.value_or(distance(state, ahead) > 1e-6 ?
+      std::atan2(ahead.y - state.y, ahead.x - state.x) : ahead.yaw);
+    if (std::isfinite(yaw)) {
+      const double heading_error = wrap(state.yaw - yaw);
+      const double speed = std::min(settings_.reference_speed, settings_.max_linear_speed);
+      cost += settings_.velocity_weight * square(forward_speed * std::cos(heading_error) - speed) +
+        settings_.heading_weight * square(heading_error);
+    }
   }
   return cost + settings_.distance_weight *
          map.distance.value_or(route_distance) +

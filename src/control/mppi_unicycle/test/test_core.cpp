@@ -667,6 +667,116 @@ TEST(UnicycleMppi, PredictsTrajectoriesForVisualization)
   EXPECT_TRUE(controller.elite_trajectories(10).empty());
 }
 
+TEST(UnicycleMppi, AlignsWithTheReferenceYawInsteadOfTheRouteLookahead)
+{
+  Settings settings;
+  settings.wheel_speed_floor = 0.0;
+  settings.use_sg_filter = false;
+  settings.heading_weight = 200.0;
+  settings.velocity_weight = settings.distance_weight = settings.terminal_weight = 0.0;
+  for (const double yaw : {-0.6, 0.6}) {
+    MppiCore controller(settings);
+    controller.set_route(straight_route(3.0));
+    const auto result = controller.solve({}, {}, [yaw](const Pose &) {
+        MapCost cost;
+        cost.ref_yaw = yaw;
+        return cost;
+      });
+    ASSERT_TRUE(result);
+    // The route lookahead points straight on. Only the yaw grid asks for this turn.
+    EXPECT_GT(std::copysign(1.0, yaw) * result->command.omega, 0.2);
+  }
+}
+
+TEST(UnicycleMppi, EvaluatesVelocityAlongTheReferenceYaw)
+{
+  Settings settings;
+  settings.wheel_speed_floor = 0.0;
+  settings.use_sg_filter = false;
+  settings.velocity_weight = 2000.0;
+  settings.heading_weight = settings.distance_weight = settings.terminal_weight = 0.0;
+  settings.control_change_weight = {0.0, 0.0};
+  std::array<double, 2> speeds;
+  const std::array<double, 2> headings{0.0, pi};
+  for (std::size_t i = 0; i < headings.size(); ++i) {
+    MppiCore controller(settings);
+    controller.set_route(straight_route(3.0));
+    const auto result = controller.solve({}, {}, [&](const Pose &) {
+        MapCost cost;
+        cost.ref_yaw = headings[i];
+        return cost;
+      });
+    ASSERT_TRUE(result);
+    speeds[i] = result->command.v;
+  }
+  // Forward motion helps the reference velocity when aligned and opposes it at half a turn.
+  EXPECT_GT(speeds[0], 0.03);
+  EXPECT_LT(speeds[1], 0.01);
+}
+
+TEST(UnicycleMppi, WrapsTheReferenceYawAndSkipsUndefinedDirections)
+{
+  Settings settings;
+  settings.wheel_speed_floor = 0.0;
+  settings.use_sg_filter = false;
+  MppiCore a(settings), b(settings);
+  const std::vector<Pose> route{{}, {-3.0, 0.0, pi}};
+  a.set_route(route);
+  b.set_route(route);
+  const auto reference = [](double yaw) {
+      return [yaw](const Pose &) {
+               MapCost cost;
+               cost.ref_yaw = yaw;
+               return cost;
+             };
+    };
+  const Pose pose{0.0, 0.0, pi - 0.03};
+  const auto first = a.solve(pose, {}, reference(-pi + 0.03));
+  const auto second = b.solve(pose, {}, reference(pi + 0.03));
+  ASSERT_TRUE(first && second);
+  EXPECT_NEAR(first->command.v, second->command.v, 1e-12);
+  EXPECT_NEAR(first->command.omega, second->command.omega, 1e-12);
+  for (std::size_t i = 0; i < a.sample_costs().size(); ++i) {
+    EXPECT_NEAR(a.sample_costs()[i], b.sample_costs()[i], 1e-10);
+  }
+
+  // Outside the grid and on cells without a direction, the yaw terms do not reject rollouts
+  // or introduce the lookahead direction in place of the undefined one.
+  Settings no_direction = settings;
+  no_direction.velocity_weight = no_direction.heading_weight = 0.0;
+  for (const double undefined : {std::numeric_limits<double>::quiet_NaN(),
+      std::numeric_limits<double>::infinity()})
+  {
+    MppiCore unknown(settings);
+    MppiCore no_direction_cost(no_direction);
+    unknown.set_route(route);
+    no_direction_cost.set_route(route);
+    const auto result = unknown.solve(pose, {}, reference(undefined));
+    const auto baseline = no_direction_cost.solve(pose, {}, reference(0.0));
+    ASSERT_TRUE(result && baseline);
+    EXPECT_EQ(unknown.sample_costs(), no_direction_cost.sample_costs());
+    EXPECT_EQ(result->command.v, baseline->command.v);
+    EXPECT_EQ(result->command.omega, baseline->command.omega);
+  }
+}
+
+TEST(UnicycleMppi, KeepsTheRequestedGoalYawWhenTheGridPointsElsewhere)
+{
+  Settings settings;
+  settings.wheel_speed_floor = 0.0;
+  MppiCore controller(settings);
+  const Pose goal{1.0, 0.0, 0.8};
+  controller.set_route({{}, goal});
+  Pose pose{goal.x, goal.y, 0.0};
+  const Costmap costmap = [](const Pose &) {
+      MapCost cost;
+      cost.ref_yaw = -0.8;
+      return cost;
+    };
+  EXPECT_TRUE(drive(controller, pose, 10.0, costmap, [](const Pose &, const VOmega &) {}));
+  EXPECT_LT(std::abs(wrap(pose.yaw - goal.yaw)), settings.yaw_goal_tolerance);
+}
+
 TEST(UnicycleMppi, CollisionCostWeightsSamplesWithoutChangingTheReferenceRoute)
 {
   Settings settings;
