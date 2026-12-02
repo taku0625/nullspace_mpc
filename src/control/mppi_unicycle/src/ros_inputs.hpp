@@ -55,9 +55,6 @@ inline Settings declare_settings(rclcpp::Node & node)
   settings.wheel_accel_limit = node.declare_parameter("wheel_accel_limit", settings.wheel_accel_limit);
   settings.wheel_decel_limit = node.declare_parameter("wheel_decel_limit", settings.wheel_decel_limit);
   settings.command_timeout = node.declare_parameter("command_timeout", settings.command_timeout);
-  settings.detour_range = node.declare_parameter("detour_range", settings.detour_range);
-  settings.detour_max_offset = node.declare_parameter(
-    "detour_max_offset", settings.detour_max_offset);
 
   auto pair = [&node](const std::string & name, std::array<double, 2> defaults) {
       const auto value = node.declare_parameter(name, std::vector<double>{defaults[0], defaults[1]});

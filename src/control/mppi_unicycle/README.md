@@ -5,7 +5,8 @@ The recorded-route controller takes a `FollowPath` action and a matching
 `map → base_link` TF and publishes `geometry_msgs/msg/TwistStamped` to
 `/cmd_vel`. The action server stops the chassis on completion, cancellation,
 stale localization or collision data, and loss of route progress. With a
-collision costmap it leads the robot around obstacles on the route. The solver
+collision costmap it adds obstacle costs to the sampled trajectories while
+tracking the recorded reference route. The solver
 runs in every control cycle. Where no trajectory keeps clear of the obstacles,
 the command of that cycle is a stop, and the route goes on with the first
 cycle that finds one.
@@ -84,29 +85,16 @@ controller does not look for obstacles.
 
 The original `mppi_3d` read the local costmap of `move_base`, which inflated the obstacles by
 the radius of the robot, and it followed a path that a global planner had already laid around
-them. Here the route is a recording, and nothing replans it. Three parts replace that:
+them. Here the reference route is a recording and is never replanned or offset. Obstacle costs
+change the weights of the sampled trajectories, using the same MPPI update as without
+obstacles. A route blocked beyond what the samples can avoid can leave the robot stopped.
+
+The collision checks account for the body and the margin around obstacles:
 
 - **Body.** `collision_offsets` lists distances along the body axis from the base frame. The
   costmap is looked up at each of these points of a predicted pose, and the largest cost
   counts. The costmap has to be inflated by the radius of a circle around each point, so that
   the circles cover the body. The default `[0.0]` looks only at the base frame.
-- **Detour.** The collision cost alone does not take the robot around an obstacle on the
-  route. Slowing down costs less than leaving the route, and at the wheel speed floor the
-  robot cannot turn, so it stops in front of the obstacle. Before each solve the route up to
-  `detour_range` ahead of the robot is therefore sampled every 0.1 m, and each sample may
-  move sideways in steps of 0.05 m up to `detour_max_offset`. The cheapest sequence of
-  offsets is followed instead of the recorded route: an offset costs its size, a cell with
-  collision cost is charged steeply towards the lethal cost, lethal cells are not entered,
-  and the offset changes by one step per sample at most, which gives ramps of 1 in 2. A
-  term for the distance from the detour of the previous solve keeps the side once chosen.
-  The detour starts beside the robot, at an offset the robot can reach sideways without
-  crossing a lethal cell, so it never continues behind a wall the robot is passing.
-  The detour passes outside the graded cost when there is room, through the middle of a
-  gap that is too narrow for that, and around a gap that is narrower still. It returns to
-  the route behind the obstacle and ends on the recorded goal. Where no way exists it leads
-  as far as the robot can go. Without cost on the route the route is followed as recorded,
-  and the commands are the same as without a costmap. Either parameter at zero switches the
-  detours off.
 - **Margin.** A robot outside of every margin enters none: a predicted pose in a margin
   rejects its sample, like one on a lethal cell. A robot that stands within a margin can leave
   it. Somebody stepped up to it, or stood behind it when the route was started. Its rollouts
@@ -130,11 +118,6 @@ them. Here the route is a recording, and nothing replans it. Three parts replace
     obstacle in front of it the robot cannot back away, so it stands.
   - A costmap without the values 101 to 127 has no margin that could be left. On a lethal cell
     the robot does not move.
-  - While the robot stands within a margin it keeps the detour it was following. A new one is
-    planned from outside the margin.
-- **Cost behind the robot.** Cost on the route that falls from the robot on, down to zero,
-  comes from an obstacle behind or beside the robot. The robot leaves it by driving on, so it
-  is no reason for a detour.
 - **Turn in place.** A turn goes on while the poses of the next three prediction steps are
   ones the robot may be on, by the same rules as the rollouts.
 - **No trajectory.** When every sample is rejected, or the turn in place is, the command of
@@ -146,15 +129,14 @@ them. Here the route is a recording, and nothing replans it. Three parts replace
   lethal cell. `stall_timeout` (8 s) ends a route only when the robot does not move on
   commands that would move it.
 
-While a detour is followed, the distance cost refers to the detour instead of the
-`distance_error` layer, and the stops and turns in place refer to it as well. The route
-progress and the goal still follow the recorded route.
+The distance cost always refers to the `distance_error` layer (or to the recorded route
+when that layer is unavailable). The heading, terminal target, progress and stops also follow
+the recorded route.
 
-The costmap must reach `hypot(detour_range + largest offset of collision_offsets,
-detour_max_offset)` from the robot, or the part of a detour outside it counts as blocked. The
-node warns when it is smaller. It also warns when `reference_speed` leaves less than
+The costmap must contain the predicted poses and every point of `collision_offsets`; a pose
+outside it counts as blocked. The node warns when `reference_speed` leaves less than
 0.3 rad/s between the wheel speed limit and the wheel speed floor: the robot then has to slow
-down for every turn and steers late around obstacles.
+down for every turn.
 
 ## Actuator response
 
@@ -198,7 +180,7 @@ While a route is followed, the node publishes in the `map` frame:
 | Topic | Type | Content |
 | --- | --- | --- |
 | `/mpc/predicted_pose` | `geometry_msgs/msg/PoseStamped` | Pose the rollouts start from, stamped with the time the command reaches the wheels |
-| `/mpc/optimal_traj` | `visualization_msgs/msg/MarkerArray` | Predicted poses of the optimal inputs as red arrows, and the detour that is followed as a yellow line (namespace `detour`) |
+| `/mpc/optimal_traj` | `visualization_msgs/msg/MarkerArray` | Predicted poses of the optimal inputs as red arrows |
 | `/mpc/sampled_traj` | `visualization_msgs/msg/MarkerArray` | Every sampled trajectory: blue for the samples that count, red for the ones rejected on a lethal cell |
 | `/mpc/calc_time` | `std_msgs/msg/Float32` | Duration of the last solve in milliseconds |
 

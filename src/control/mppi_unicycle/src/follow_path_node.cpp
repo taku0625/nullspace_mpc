@@ -158,15 +158,13 @@ public:
           if (grid_map::GridMapRosConverter::fromOccupancyGrid(grid, collision_layer, collision_)) {
             add_margin_depth(collision_);
             collision_received_ = Clock::now();
-            warn_about_a_small_costmap();
           } else {
             collision_received_.reset();
           }
         });
       RCLCPP_INFO(
-        get_logger(), "Collision costmap %s looked up at %zu points on the body axis, detours "
-        "up to %.2f m beside the route examined %.2f m ahead", costmap_topic.c_str(),
-        collision_offsets_.size(), settings_.detour_max_offset, settings_.detour_range);
+        get_logger(), "Collision costmap %s looked up at %zu points on the body axis",
+        costmap_topic.c_str(), collision_offsets_.size());
     }
     const auto interval = positive_parameter(*this, "control_interval", 0.05);
     timer_ = create_wall_timer(std::chrono::duration<double>(interval), [this] {step();});
@@ -199,21 +197,6 @@ private:
         "late around obstacles. A reference_speed near %.2f m/s leaves the most room",
         cruise, settings_.wheel_speed_limit, settings_.wheel_speed_floor, std::max(room, 0.0),
         0.5 * (settings_.wheel_speed_limit + settings_.wheel_speed_floor));
-    }
-  }
-
-  // Cells outside the costmap count as obstacles, so a detour cannot leave it.
-  void warn_about_a_small_costmap()
-  {
-    const double ahead = settings_.detour_range +
-      *std::max_element(collision_offsets_.begin(), collision_offsets_.end());
-    const double needed = std::hypot(ahead, settings_.detour_max_offset);
-    const double covered = 0.5 * collision_.getLength().minCoeff();
-    if (settings_.detour_range > 0.0 && settings_.detour_max_offset > 0.0 && covered < needed) {
-      RCLCPP_WARN_THROTTLE(
-        get_logger(), *get_clock(), 10000, "The collision costmap reaches %.2f m from its "
-        "center, but detours examine the route up to %.2f m from the robot. Enlarge the costmap "
-        "or reduce detour_range and detour_max_offset", covered, needed);
     }
   }
 
@@ -358,7 +341,7 @@ private:
     const rclcpp::Time stamp = now();
     if (optimal_trajectory_->get_subscription_count() > 0) {
       MarkerArray arrows;
-      arrows.markers.reserve(optimal.size() + 1);
+      arrows.markers.reserve(optimal.size());
       for (const auto & pose : optimal) {
         auto arrow = prediction_marker(
           stamp, "optimal_trajectory", static_cast<int>(arrows.markers.size()), 0.3);
@@ -372,20 +355,6 @@ private:
         arrow.color.r = 1.0f;
         arrow.color.a = 1.0f;
         arrows.markers.push_back(arrow);
-      }
-      // The route as it is followed around obstacles.
-      const auto detour = core_.detour();
-      if (detour.size() > 1) {
-        auto line = prediction_marker(stamp, "detour", 0, 0.3);
-        line.type = Marker::LINE_STRIP;
-        line.scale.x = 0.02;
-        line.color.r = 1.0f;
-        line.color.g = 0.8f;
-        line.color.a = 0.9f;
-        for (const auto & pose : detour) {
-          line.points.push_back(marker_point(pose, 0.015));
-        }
-        arrows.markers.push_back(line);
       }
       optimal_trajectory_->publish(arrows);
     }

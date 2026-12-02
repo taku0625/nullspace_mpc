@@ -667,135 +667,49 @@ TEST(UnicycleMppi, PredictsTrajectoriesForVisualization)
   EXPECT_TRUE(controller.elite_trajectories(10).empty());
 }
 
-TEST(UnicycleMppi, DetoursAroundAnObstacleOnTheRoute)
+TEST(UnicycleMppi, CollisionCostWeightsSamplesWithoutChangingTheReferenceRoute)
 {
-  for (const double across : {0.0, 0.15, -0.2}) {
-    SCOPED_TRACE(across);
-    MppiCore controller(Settings{});
-    const auto route = straight_route(5.0);
-    controller.set_route(route);
-    const std::vector<std::array<double, 2>> obstacle{{2.0, across}};
-    const auto costmap = obstacle_costmap(obstacle);
-
-    Pose pose;
-    double closest = std::numeric_limits<double>::infinity(), widest = 0.0;
-    int stops = 0;
-    bool moving = false, detoured = false;
-    EXPECT_TRUE(drive(controller, pose, 90.0, costmap, [&](const Pose & at, const VOmega & command) {
-        closest = std::min(closest, obstacle_distance(obstacle, at));
-        widest = std::abs(at.y) > std::abs(widest) ? at.y : widest;
-        stops += moving && command.v == 0.0;
-        moving = command.v > 0.0;
-        detoured = detoured || !controller.detour().empty();
-      }));
-    EXPECT_LT(distance(pose, route.back()), 0.11);
-    EXPECT_TRUE(detoured);
-    // The robot passes outside the graded cost, on the side that takes the smaller offset.
-    EXPECT_GT(closest, lethal_distance + graded_distance - 0.03);
-    EXPECT_LT(std::abs(widest), lethal_distance + graded_distance + std::abs(across) + 0.08);
-    if (across != 0.0) {
-      EXPECT_LT(widest * across, 0.0);
-    }
-    EXPECT_EQ(stops, 0);
-    // The route is followed as recorded again behind the obstacle.
-    EXPECT_TRUE(controller.detour().empty());
+  Settings settings;
+  settings.collision_weight = 0.0;
+  settings.use_sg_filter = false;
+  settings.wheel_speed_floor = 0.0;
+  MppiCore plain(settings), unweighted(settings);
+  settings.collision_weight = 65.0;
+  MppiCore weighted(settings);
+  const auto route = straight_route(3.0);
+  for (auto * controller : {&plain, &unweighted, &weighted}) {
+    controller->set_route(route);
   }
-}
-
-TEST(UnicycleMppi, KeepsTheSideOfADetourWhileTheObstacleMoves)
-{
-  MppiCore controller(Settings{});
-  controller.set_route(straight_route(5.0));
-  Pose pose;
-  VOmega command;
-  int side = 0, changes = 0;
-  for (int tick = 0; tick < 1600; ++tick) {
-    // The obstacle is seen a few centimetres to either side of the route in turn.
-    const double across = 0.04 * (tick % 3 - 1);
-    const auto result = controller.solve(pose, command, obstacle_costmap({{2.0, across}}));
-    ASSERT_TRUE(result);
-    if (result->goal_reached) {
-      break;
-    }
-    double widest = 0.0;
-    for (const auto & point : controller.detour()) {
-      widest = std::abs(point.y) > std::abs(widest) ? point.y : widest;
-    }
-    const int now = widest > 0.0 ? 1 : widest < 0.0 ? -1 : 0;
-    changes += side != 0 && now != 0 && now != side;
-    side = now != 0 ? now : side;
-    command = result->command;
-    pose = advance(pose, command, control_interval);
-  }
-  EXPECT_NE(side, 0);
-  EXPECT_EQ(changes, 0);
-  EXPECT_GT(pose.x, 4.8);
-}
-
-TEST(UnicycleMppi, PassesThroughAGapAndAroundOneThatIsTooNarrow)
-{
-  struct Case
-  {
-    double half_gap;
-    bool through;
-  };
-  for (const auto & [half_gap, through] : {Case{0.50, true}, Case{0.36, false}}) {
-    SCOPED_TRACE(half_gap);
-    MppiCore controller(Settings{});
-    const auto route = straight_route(5.0);
-    controller.set_route(route);
-    const std::vector<std::array<double, 2>> posts{{2.0, half_gap}, {2.0, -half_gap}};
-    const auto costmap = obstacle_costmap(posts);
-    Pose pose;
-    double closest = std::numeric_limits<double>::infinity(), widest = 0.0;
-    EXPECT_TRUE(drive(controller, pose, 120.0, costmap, [&](const Pose & at, const VOmega &) {
-        closest = std::min(closest, obstacle_distance(posts, at));
-        widest = std::max(widest, std::abs(at.y));
-      }));
-    EXPECT_GT(closest, lethal_distance);
-    if (through) {
-      EXPECT_LT(widest, 0.08);
-    } else {
-      EXPECT_GT(widest, half_gap + lethal_distance);
-    }
-  }
-}
-
-TEST(UnicycleMppi, KeepsADetourOnTheSideOfAWallTheRobotIsOn)
-{
-  // Two walls beside the route leave a gap that is too narrow, so the robot passes outside
-  // the nearer one. The cheaper way between the walls lies behind that wall from there.
-  std::vector<std::array<double, 2>> walls;
-  for (int i = 0; i <= 40; ++i) {
-    walls.push_back({1.5 + 0.05 * i, 0.37});
-    walls.push_back({1.5 + 0.05 * i, -0.53});
-  }
-  const auto costmap = obstacle_costmap(walls);
-  MppiCore controller(Settings{});
-  const auto route = straight_route(5.0);
-  controller.set_route(route);
-  Pose pose;
-  double closest = std::numeric_limits<double>::infinity(), widest = 0.0;
-  bool crossed = false;
-  EXPECT_TRUE(drive(controller, pose, 150.0, costmap, [&](const Pose & at, const VOmega &) {
-      closest = std::min(closest, obstacle_distance(walls, at));
-      widest = std::max(widest, at.y);
-      // Beside the wall, the detour stays on the side of the robot.
-      for (const auto & point : controller.detour()) {
-        crossed = crossed ||
-        (at.x > 1.5 && at.x < 3.5 && at.y > 0.37 && point.x > 1.5 && point.x < 3.5 &&
-        point.y < 0.37);
+  const Costmap costmap = [](const Pose & pose) {
+      MapCost cost;
+      if (pose.x > 0.01 && pose.x < 1.0 && std::abs(pose.y) < 0.3) {
+        cost.collision = 0.8;
       }
-    }));
-  EXPECT_FALSE(crossed);
-  EXPECT_GT(closest, lethal_distance);
-  EXPECT_GT(widest, 0.37 + lethal_distance);
-  EXPECT_LT(distance(pose, route.back()), 0.11);
+      return cost;
+    };
+  const auto a = plain.solve({}, {}, {});
+  const auto b = unweighted.solve({}, {}, costmap);
+  const auto c = weighted.solve({}, {}, costmap);
+  ASSERT_TRUE(a && b && c);
+  // With zero collision weight a finite obstacle cost changes neither the route costs nor
+  // the command. A separate planner that offsets the reference route would change both.
+  EXPECT_EQ(plain.sample_costs(), unweighted.sample_costs());
+  EXPECT_EQ(a->command.v, b->command.v);
+  EXPECT_EQ(a->command.omega, b->command.omega);
+
+  // The same rollouts cost more when the collision weight is enabled, and change the command.
+  int penalized = 0;
+  for (std::size_t i = 0; i < plain.sample_costs().size(); ++i) {
+    EXPECT_GE(weighted.sample_costs()[i], plain.sample_costs()[i]);
+    penalized += weighted.sample_costs()[i] > plain.sample_costs()[i];
+  }
+  EXPECT_GT(penalized, 0);
+  EXPECT_GT(std::hypot(c->command.v - a->command.v, c->command.omega - a->command.omega), 1e-6);
 }
 
-TEST(UnicycleMppi, StopsInFrontOfABlockedRouteAndFollowsItAsRecordedWithoutDetours)
+TEST(UnicycleMppi, StopsInFrontOfABlockedRoute)
 {
-  // A wall across the route, wider than the largest detour.
+  // A wall across the route blocks every sampled trajectory.
   std::vector<std::array<double, 2>> wall;
   for (int i = -60; i <= 60; ++i) {
     wall.push_back({2.5, 0.05 * i});
@@ -814,15 +728,12 @@ TEST(UnicycleMppi, StopsInFrontOfABlockedRouteAndFollowsItAsRecordedWithoutDetou
   EXPECT_LT(std::abs(pose.y), 0.05);
   EXPECT_FALSE(controller.solve(pose, {}, blocked));
 
-  // With detours switched off an obstacle on the route stops the robot as well.
-  settings.detour_range = 0.0;
+  // A post on the recorded route also stops the robot when the samples find no way past it.
   MppiCore direct(settings);
   direct.set_route(straight_route(5.0));
   const auto post = obstacle_costmap({{2.0, 0.0}});
   pose = {};
-  EXPECT_FALSE(drive(direct, pose, 60.0, post, [&](const Pose &, const VOmega &) {
-      EXPECT_TRUE(direct.detour().empty());
-    }));
+  EXPECT_FALSE(drive(direct, pose, 60.0, post, [](const Pose &, const VOmega &) {}));
   EXPECT_LT(pose.x, 2.0);
   EXPECT_LT(std::abs(pose.y), 0.2);
 }
@@ -937,16 +848,15 @@ TEST(UnicycleMppi, ComesNoCloserToAnObstacleWhoseMarginItStandsIn)
     };
 
   // An obstacle ahead on the left, within the margin of the front of the robot. Straight
-  // ahead the robot would pass it closer than it is now. It gives way to the right instead,
-  // passes and returns to the route.
+  // ahead the robot would pass it closer than it is now. The sampled trajectories may move
+  // to the right or stop, but must stay within the permitted margin depth.
   ASSERT_LT(
     obstacle_distance({{0.36, 0.25}}, {0.14, 0.0, 0.0}),
     obstacle_distance({{0.36, 0.25}}, {}) - 0.02);
-  const auto passed = run({0.36, 0.25});
-  EXPECT_TRUE(passed.reached);
-  EXPECT_LT(passed.side, -0.15);
-  EXPECT_LT(passed.deepened, 0.15);
-  EXPECT_LT(passed.approached, 0.015);
+  const auto beside = run({0.36, 0.25});
+  EXPECT_LE(beside.side, 0.0);
+  EXPECT_LT(beside.deepened, 0.15);
+  EXPECT_LT(beside.approached, 0.015);
 
   // Further in front of the robot, it gives way as far as that takes it no closer.
   const auto blocked = run({0.40, 0.22});
@@ -1040,7 +950,6 @@ TEST(UnicycleMppi, IgnoresACostmapWithoutCostOnTheRoute)
     ASSERT_TRUE(a && b);
     ASSERT_EQ(a->command.v, b->command.v);
     ASSERT_EQ(a->command.omega, b->command.omega);
-    EXPECT_TRUE(mapped.detour().empty());
     command = a->command;
     pose = advance(pose, command, control_interval);
   }

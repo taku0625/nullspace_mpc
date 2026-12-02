@@ -67,13 +67,6 @@ struct Settings
   double wheel_decel_limit{0.0};
   // Time in seconds for which the chassis keeps driving on its last command.
   double command_timeout{0.30};
-  // Detours around obstacles. With a costmap, the route up to detour_range ahead of the robot
-  // is examined. Where it passes through collision cost, the robot follows it at lateral
-  // offsets of up to detour_max_offset instead: outside the cost where there is room, through
-  // the least cost in a narrow gap, and on the side taken before while both stay open. Zero in
-  // either value follows the route as recorded.
-  double detour_range{2.5};  // m
-  double detour_max_offset{1.0};  // m
 };
 
 // Times of one solve in seconds on the clock of command_sent().
@@ -143,9 +136,6 @@ public:
   // A sample that reaches a lethal cell has an infinite cost.
   const std::vector<Pose> & sampled_states() const;
   const std::vector<double> & sample_costs() const;
-  // The stretch of the route ahead of the robot as the latest solve() followed it around
-  // obstacles. Empty while the route is followed as recorded.
-  std::vector<Pose> detour() const;
   double calculation_time_ms() const;
 
 private:
@@ -162,7 +152,6 @@ private:
     Pose target;  // Route position one horizon ahead. It takes the role of the goal state.
     double lookahead;  // Distance along the route to the point that gives the reference direction.
     std::vector<Segment> window;  // Route segments within reach of the rollouts, in path order.
-    bool detoured;  // The window is offset from the recorded route.
   };
 
   // Tangential speeds of the left and right wheel in m/s.
@@ -188,11 +177,8 @@ private:
   };
 
   Pose pose_at(double arc) const;
-  void plan_detour(const Pose & pose, const Costmap & costmap, bool within_margin);
   void update_margin(const MapCost & here);
   double margin_limit() const;  // Deepest that a way may pass through a margin. Zero: not at all.
-  double detour_offset(double arc) const;
-  Pose followed_pose(double arc) const;  // The route pose with the detour applied.
   double project(const Pose & pose, double progress) const;
   void update_progress(const Pose & pose);
   VOmega limit(VOmega input, bool rotate_only) const;
@@ -218,10 +204,6 @@ private:
   std::vector<Pose> route_;
   std::vector<double> arc_;
   double progress_{};
-  // Lateral offsets of the followed route, left positive, at the arcs
-  // (detour_first_ + i) * detour_spacing. Empty while the route is followed as recorded.
-  std::vector<double> detour_;
-  long detour_first_{};
   // With a wheel speed floor the robot drives forward or turns in place, and brakes in between.
   enum class Maneuver {drive, brake, turn};
 
