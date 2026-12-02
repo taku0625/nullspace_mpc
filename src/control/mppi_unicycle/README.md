@@ -184,12 +184,62 @@ down to rest within the one limit and speeds up within the other.
 - With a time constant or an acceleration limit, the rollouts move the wheels through the same
   response. The speed cost then uses the speed the robot reaches. The costs of the inputs stay
   on the inputs.
-- The route progress, the goal and the stops and turns in place still follow the measured
-  pose, because a wrong prediction must not skip a corner or end the route early.
+- The route progress, the goal and the stops still follow the measured pose, because a wrong
+  prediction must not skip a corner or end the route early. Turns in place follow it as well,
+  unless the chassis reports its wheel speeds ([Turns in place](#turns-in-place)).
 
 Take the values from recorded wheel speeds, not from the drive configuration. If a limit is
 uncertain, use the lower value: a limit that is too high leaves part of the swing, and one
 that is too low only makes the plan more cautious.
+
+## Turns in place
+
+A robot on sensorless ESCs does not turn as a turn command says. Its wheels start from rest on
+the schedule of the ESCs: the chassis holds them at their start speed for most of a second,
+and sometimes for twice as long, whatever the command asks for. After a stop command the
+wheels slow down within their limit to the start speed, where the ESCs take them over, and
+the robot turns on meanwhile: by a quarter of a radian from 1 rad/s and by a radian from
+2 rad/s. And the pose that shows all this is a fifth of a second old.
+
+Without more to go on, a turn in place follows the measured pose: its yaw rate is three
+times the heading error, between the rate of the floor speed and `max_angular_speed`, and it
+stops when the pose is within 22.5 degrees of the route ahead, or within `yaw_goal_tolerance`
+of the goal yaw. Where it comes to rest then depends on how fast it happened to be.
+
+`wheel_state_topic` names the `misachiya_drive/msg/DriveState` of the chassis. With the
+wheel targets it reports, a turn in place runs differently:
+
+- **The heading counts as it is by now.** The targets tell how the robot has turned since the
+  pose was measured, and at what rate it turns.
+- **The turn ends where the robot will stand.** It runs at the top rate, comes down to the
+  rate of the floor speed just before the target, and stops when the angle it turns on by
+  after a stop is all that is left. A stop from the floor rate is exact to a few hundredths
+  of a radian. One from a higher rate is not: the robot turns too far between two solves.
+- **The next maneuver begins when the wheels are told to rest**, not when the poses show the
+  robot standing. The chassis starts them once they stand.
+- **The body is examined in the costmap as far as it will swing**: what it has turned since
+  the pose, one more control cycle, and the angle it turns on by after a stop.
+- A turn that ends within `yaw_goal_tolerance` of the goal yaw is not corrected while the
+  pose that shows it there is still on its way.
+
+| Parameter | Unit | Meaning |
+| --- | --- | --- |
+| `wheel_state_topic` | | Topic of the chassis state. Empty: turns follow the measured pose |
+| `left_wheel_sign`, `right_wheel_sign` | | Sign of each wheel target for forward motion (1 and -1 by default) |
+| `turn_track_width` | m | Track on which the wheel speeds turn the robot. Zero takes `track_width` |
+| `turn_start_delay` | s | Time for which the robot stands after its wheels were told to start |
+| `turn_stop_delay` | s | Time for which it turns on at its yaw rate after a stop command |
+| `turn_stop_angle` | rad | Angle it turns on by from the rate of the floor speed to rest |
+
+The four values come from a recording of turns in place (`identify_drive_response` of
+misachiya_ws prints them). With all of them at zero a turn still ends on the wheel targets, the
+age of the pose and `wheel_decel_limit`, within about 0.06 rad on a simulated Misachiya chassis.
+Reports older than 0.3 s do not count, and the turn goes on by the measured pose.
+
+With the stop anticipated, `max_angular_speed` can be as high as the wheel speed limit allows
+(`wheel_speed_limit / (track_width / 2)`, which caps it in any case). That shortens turns of
+more than a right angle. A turn of 45 degrees is over before the wheels are far past their
+start speed, and takes as long as before.
 
 ## Visualization
 

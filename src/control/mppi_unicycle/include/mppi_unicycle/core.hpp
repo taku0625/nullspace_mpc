@@ -67,6 +67,17 @@ struct Settings
   double wheel_decel_limit{0.0};
   // Time in seconds for which the chassis keeps driving on its last command.
   double command_timeout{0.30};
+  // Turns in place with a drive that reports its wheel speeds (wheels_reported()). The robot
+  // does not stand where a stop command reaches it: after the stop delay the wheels slow down
+  // within their limit to the floor speed, where sensorless ESCs take them over, and the robot
+  // turns on by the stop angle until those have stopped them. A turn is ended early by that
+  // much. The values come from a recording of turns in place. Zero leaves a part out.
+  double turn_track_width{0.0};  // m on which the wheel speeds turn the robot. Zero: track_width.
+  // Time in seconds for which a robot stands after its wheels were told to start, if it then
+  // turned as their speeds say. An ESC takes that long to get a resting wheel to its speed.
+  double turn_start_delay{0.0};
+  double turn_stop_delay{0.0};  // s for which the robot turns on at its yaw rate
+  double turn_stop_angle{0.0};  // rad from the yaw rate of the floor speed to rest
   // Detours around obstacles. With a costmap, the route up to detour_range ahead of the robot
   // is examined. Where it passes through collision cost, the robot follows it at lateral
   // offsets of up to detour_max_offset instead: outside the cost where there is room, through
@@ -123,6 +134,14 @@ public:
   void set_route(std::vector<Pose> route);
   // Records a command sent to the chassis, zero commands included. Times must not decrease.
   void command_sent(const VOmega & command, double time);
+  // Reports the speeds that the drive turns its wheels at: the left and the right tangential
+  // speed in m/s, forward positive, at a time on the clock of command_sent(). `held` tells
+  // that the drive keeps starting wheels at their start speed, whatever the command asks for.
+  // With reports no older than a few control cycles, a turn in place follows them: the
+  // heading counts as it is by now, later than the pose was measured, the turn ends where the
+  // robot will stand after the stop, and the next maneuver begins as soon as the wheels are
+  // told to rest. Without reports a turn follows the measured pose and velocity alone.
+  void wheels_reported(const std::array<double, 2> & speed, bool held, double time);
   // Plans from the pose as if the wheels followed a command at once.
   std::optional<Solution> solve(
     const Pose & pose, const VOmega & measured, const Costmap & costmap);
@@ -187,6 +206,26 @@ private:
     VOmega command;
   };
 
+  struct WheelReport
+  {
+    double time;
+    double yaw_rate;  // rad/s that the reported wheel speeds turn the robot at
+    double turned;  // rad turned since the first report that is kept
+    bool resting;  // Both wheels are told to stand.
+    bool held;  // The drive keeps starting wheels at their start speed.
+  };
+
+  // What the reports of the drive say about a turn at the time of a solve.
+  struct Turning
+  {
+    double yaw_rate;  // rad/s by now
+    double turned;  // rad turned since the pose was measured
+    bool resting;
+    bool held;
+    double standing;  // s for which the robot still stands after its wheels were told to start
+    double age;  // s since the last report
+  };
+
   Pose pose_at(double arc) const;
   void plan_detour(const Pose & pose, const Costmap & costmap, bool within_margin);
   void update_margin(const MapCost & here);
@@ -201,6 +240,13 @@ private:
   bool wheels_modelled() const;
   VOmega drive(Wheels & wheels, const VOmega & command, double dt) const;
   std::optional<Start> predict(const Pose & pose, const Timing & timing) const;
+  std::optional<Turning> turning(const Timing * timing) const;
+  double turn_track() const;  // m on which the wheel speeds turn the robot
+  // Yaw rate in rad/s to one side that a turn has a time from now, from the rate that the
+  // drive reported last, while it is commanded the yaw rate `goal`.
+  double turn_rate_after(const Turning & wheels, double rate, double goal, double time) const;
+  // Angle in rad that the robot turns on by after a stop command at a yaw rate in rad/s.
+  double run_on(double yaw_rate) const;
   // The cost of a step without its collision cost.
   double stage_cost(
     const Pose & state, double forward_speed, const VOmega & input, const VOmega & previous,
@@ -228,6 +274,7 @@ private:
   double wheel_min_speed_{};
   Maneuver maneuver_{Maneuver::drive};
   double turn_direction_{};
+  bool turn_slowing_{};  // The turn is on its way down to the floor speed of the wheels.
   // Least depth in the margin of an obstacle that the robot has had since it came to stand in
   // one, and zero once it has left every margin.
   double margin_floor_{};
@@ -244,6 +291,10 @@ private:
   std::vector<double> filter_coefficients_;
   std::vector<VOmega> filter_history_;  // Past filtered commands, oldest first.
   std::deque<SentCommand> sent_;  // Commands sent to the chassis, oldest first.
+  std::deque<WheelReport> reports_;  // Wheel speeds reported by the drive, oldest first.
+  double wheels_started_{-1e300};  // Time at which the wheels were last told to leave rest.
+  double solved_{-1e300};  // Time of the command of the last solve with a timing.
+  double solve_period_{};  // Time between the commands of the last two solves.
   double calculation_time_ms_{};
 };
 }  // namespace mppi_unicycle

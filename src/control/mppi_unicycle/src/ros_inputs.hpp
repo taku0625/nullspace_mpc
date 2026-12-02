@@ -55,6 +55,10 @@ inline Settings declare_settings(rclcpp::Node & node)
   settings.wheel_accel_limit = node.declare_parameter("wheel_accel_limit", settings.wheel_accel_limit);
   settings.wheel_decel_limit = node.declare_parameter("wheel_decel_limit", settings.wheel_decel_limit);
   settings.command_timeout = node.declare_parameter("command_timeout", settings.command_timeout);
+  settings.turn_track_width = node.declare_parameter("turn_track_width", settings.turn_track_width);
+  settings.turn_start_delay = node.declare_parameter("turn_start_delay", settings.turn_start_delay);
+  settings.turn_stop_delay = node.declare_parameter("turn_stop_delay", settings.turn_stop_delay);
+  settings.turn_stop_angle = node.declare_parameter("turn_stop_angle", settings.turn_stop_angle);
   settings.detour_range = node.declare_parameter("detour_range", settings.detour_range);
   settings.detour_max_offset = node.declare_parameter(
     "detour_max_offset", settings.detour_max_offset);

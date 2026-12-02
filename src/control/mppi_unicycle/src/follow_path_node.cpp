@@ -150,6 +150,43 @@ public:
         [this](const DriveState & state) {drive_state_ = state;});
     }
 
+    // The wheel targets of the chassis tell how the robot turns at the moment, which a pose
+    // shows late. Turns in place follow them while they arrive. Without them, or when they
+    // stop, a turn follows the poses alone.
+    const auto wheel_state_topic = declare_parameter<std::string>("wheel_state_topic", "");
+    const std::array<int64_t, 2> wheel_signs{
+      declare_parameter<int64_t>("left_wheel_sign", 1),
+      declare_parameter<int64_t>("right_wheel_sign", -1)};
+    if (std::abs(wheel_signs[0]) != 1 || std::abs(wheel_signs[1]) != 1) {
+      throw std::invalid_argument("left_wheel_sign and right_wheel_sign must be 1 or -1");
+    }
+    if (!wheel_state_topic.empty()) {
+      wheel_sub_ = create_subscription<DriveState>(
+        wheel_state_topic, rclcpp::SensorDataQoS().keep_last(4),
+        [this, wheel_signs](const DriveState & state) {
+          const auto & stamp = state.stamp;
+          if (stamp.sec < 0 || stamp.nanosec >= 1000000000U ||
+          (stamp.sec == 0 && stamp.nanosec == 0))
+          {
+            return;
+          }
+          // The chassis reports shaft speeds with the sign of each ESC. While it waits for
+          // the ESCs to find their rotors it holds starting wheels at their start speed.
+          core_.wheels_reported(
+            {wheel_radius_ * static_cast<double>(wheel_signs[0]) * state.left_target_rad_s,
+              wheel_radius_ * static_cast<double>(wheel_signs[1]) * state.right_target_rad_s},
+            state.reason == "WAIT_ESC_OBSERVER",
+            rclcpp::Time(stamp, get_clock()->get_clock_type()).seconds());
+        });
+      RCLCPP_INFO(
+        get_logger(), "Turns in place follow the wheel targets on %s: a turn ends %.3f s x its "
+        "yaw rate, the way down to the floor speed and %.3f rad before its target, on a track "
+        "of %.3f m, %.2f s after the wheels were told to start", wheel_state_topic.c_str(),
+        settings_.turn_stop_delay, settings_.turn_stop_angle,
+        settings_.turn_track_width > 0.0 ? settings_.turn_track_width : settings_.track_width,
+        settings_.turn_start_delay);
+    }
+
     const auto costmap_topic = declare_parameter<std::string>("collision_costmap_topic", "");
     if (!costmap_topic.empty()) {
       costmap_timeout_ = positive_parameter(*this, "costmap_timeout", 0.5);
@@ -621,6 +658,7 @@ private:
   rclcpp::Subscription<grid_map_msgs::msg::GridMap>::SharedPtr reference_sub_;
   rclcpp::Subscription<nav_msgs::msg::OccupancyGrid>::SharedPtr collision_sub_;
   rclcpp::Subscription<DriveState>::SharedPtr drive_sub_;
+  rclcpp::Subscription<DriveState>::SharedPtr wheel_sub_;
   rclcpp_action::Server<FollowPath>::SharedPtr server_;
   rclcpp::TimerBase::SharedPtr timer_;
 };

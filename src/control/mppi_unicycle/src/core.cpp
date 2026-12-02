@@ -19,6 +19,11 @@ constexpr double no_path = std::numeric_limits<double>::infinity();
 constexpr double max_settling_time = 10.0;
 constexpr double max_pose_age = 2.0;
 constexpr double pose_step = 0.02;
+// Wheel speeds reported by the drive count for this long, and are kept for the age of a pose.
+constexpr double report_timeout = 0.3;
+constexpr double report_memory = max_pose_age + 1.0;
+// Largest step in rad between the headings that a turn in place is examined at in the costmap.
+constexpr double turn_check_step = 0.1;
 
 // A detour is a lateral offset for each route sample ahead of the robot.
 constexpr double detour_spacing = 0.10;  // m between the samples along the route
@@ -273,6 +278,8 @@ MppiCore::MppiCore(Settings settings)
     settings.control_change_weight[1], settings.wheel_speed_limit, settings.wheel_speed_floor,
     settings.actuator_dead_time, settings.actuator_time_constant, settings.wheel_accel_limit,
     settings.wheel_decel_limit, settings.detour_range, settings.detour_max_offset,
+    settings.turn_track_width, settings.turn_start_delay, settings.turn_stop_delay,
+    settings.turn_stop_angle,
   };
   if (settings.samples < 3 || settings.prediction_steps < 2 ||
     !std::all_of(positive.begin(), positive.end(),
@@ -282,7 +289,8 @@ MppiCore::MppiCore(Settings settings)
     !(settings.exploration >= 0.0 && settings.exploration <= 1.0) ||
     !(settings.alpha >= 0.0 && settings.alpha <= 1.0))
   {
-    throw std::invalid_argument("Invalid MPPI horizon, noise, limits, cost weights or detour");
+    throw std::invalid_argument(
+            "Invalid MPPI horizon, noise, limits, cost weights, detour or turn response");
   }
   if (!std::isfinite(settings.command_timeout) || settings.command_timeout <= 0.0) {
     throw std::invalid_argument("The command timeout must be positive and finite");
@@ -731,6 +739,109 @@ void MppiCore::command_sent(const VOmega & command, double time)
   }
 }
 
+double MppiCore::turn_track() const
+{
+  return settings_.turn_track_width > 0.0 ? settings_.turn_track_width : settings_.track_width;
+}
+
+void MppiCore::wheels_reported(const std::array<double, 2> & speed, bool held, double time)
+{
+  if (!std::isfinite(time) || !std::isfinite(speed[0]) || !std::isfinite(speed[1])) {
+    return;
+  }
+  if (!reports_.empty() && time < reports_.back().time) {
+    reports_.clear();  // The clock was set back.
+  }
+  const bool resting = speed[0] == 0.0 && speed[1] == 0.0;
+  double turned = 0.0;
+  if (!reports_.empty()) {
+    const auto & last = reports_.back();
+    turned = last.turned + last.yaw_rate * (time - last.time);
+    if (last.resting && !resting) {
+      wheels_started_ = time;
+    }
+  }
+  // A wheel that was told to start is not at its speed yet.
+  const bool starting = time - wheels_started_ < settings_.turn_start_delay;
+  reports_.push_back(
+    {time, starting ? 0.0 : (speed[1] - speed[0]) / turn_track(), turned, resting, held});
+  while (reports_.size() > 2 && reports_[1].time < time - report_memory) {
+    reports_.pop_front();
+  }
+}
+
+std::optional<MppiCore::Turning> MppiCore::turning(const Timing * timing) const
+{
+  if (reports_.empty()) {
+    return std::nullopt;
+  }
+  const auto & latest = reports_.back();
+  const double now = timing && std::isfinite(timing->command_time) ?
+    timing->command_time : latest.time;
+  if (now - latest.time > report_timeout || latest.time - now > report_timeout) {
+    return std::nullopt;
+  }
+  // The angle turned up to a time. A report holds until the next one.
+  const auto turned_at = [this](double time) {
+      const auto after = std::upper_bound(
+        reports_.begin(), reports_.end(), time,
+        [](double value, const WheelReport & report) {return value < report.time;});
+      if (after == reports_.begin()) {
+        return reports_.front().turned;
+      }
+      const auto & report = *(after - 1);
+      return report.turned + report.yaw_rate * (time - report.time);
+    };
+  double since = now;
+  if (timing && std::isfinite(timing->pose_time)) {
+    since = std::clamp(timing->pose_time, now - max_pose_age, now);
+  }
+  return Turning{latest.yaw_rate, turned_at(now) - turned_at(since), latest.resting, latest.held,
+    std::max(0.0, wheels_started_ + settings_.turn_start_delay - now),
+    std::max(0.0, now - latest.time)};
+}
+
+double MppiCore::turn_rate_after(
+  const Turning & wheels, double rate, double goal, double time) const
+{
+  const double half_track = 0.5 * turn_track();
+  const double floor_rate = wheel_min_speed_ / half_track;
+  if (wheels.resting || time <= wheels.standing) {
+    return rate;
+  }
+  // Wheels that have started turn at their start speed at least. The drive holds them there
+  // for a time that it does not tell, and lets them follow the command within their limits
+  // after that. They have been doing so since the report as well.
+  rate = std::max(rate, floor_rate);
+  if (wheels.held) {
+    return rate;
+  }
+  // The chassis turns a command into wheel speeds for the track it is configured with.
+  goal = std::max(floor_rate, goal * settings_.track_width / turn_track());
+  const double span = wheels.age + time - wheels.standing;
+  const double limit = (goal > rate || !(settings_.wheel_decel_limit > 0.0) ?
+    settings_.wheel_accel_limit : settings_.wheel_decel_limit) / half_track;
+  if (!(limit > 0.0)) {
+    return goal;
+  }
+  return goal > rate ? std::min(goal, rate + limit * span) : std::max(goal, rate - limit * span);
+}
+
+double MppiCore::run_on(double yaw_rate) const
+{
+  const double half_track = 0.5 * turn_track();
+  // The wheels slow down to the floor speed within their limit and are stopped from there.
+  const double floor_rate = wheel_min_speed_ / half_track;
+  const double limit = (settings_.wheel_decel_limit > 0.0 ?
+    settings_.wheel_decel_limit : settings_.wheel_accel_limit) / half_track;
+  double angle = settings_.turn_stop_delay * yaw_rate;
+  if (limit > 0.0 && yaw_rate > floor_rate) {
+    angle += (square(yaw_rate) - square(floor_rate)) / (2.0 * limit);
+  }
+  return angle + settings_.turn_stop_angle *
+         (floor_rate > 0.0 ? std::min(1.0, yaw_rate / floor_rate) : 1.0);
+}
+
 std::optional<MppiCore::Start> MppiCore::predict(const Pose & pose, const Timing & timing) const
 {
   if (!std::isfinite(timing.pose_time) || !std::isfinite(timing.command_time)) {
@@ -953,6 +1064,12 @@ std::optional<Solution> MppiCore::optimize(
   {
     return std::nullopt;
   }
+  if (timing && std::isfinite(timing->command_time)) {
+    // A turn in place looks one control cycle ahead, which is as long as the last one was.
+    const double period = timing->command_time - solved_;
+    solve_period_ = period > 0.0 && period < 1.0 ? period : 0.0;
+    solved_ = timing->command_time;
+  }
   update_progress(pose);
   const MapCost here = costmap ? costmap(pose) : MapCost{};
   update_margin(here);
@@ -970,12 +1087,59 @@ std::optional<Solution> MppiCore::optimize(
       std::atan2(lookahead.y - pose.y, lookahead.x - pose.x);
     const double error = wrap(target - pose.yaw);
     const double half_track = 0.5 * settings_.track_width;
+    // With the wheel speeds of the drive, the heading counts as it is by now: the pose is older
+    // than that, and the robot has turned since. Without them it is the measured one.
+    const auto wheels = turning(timing);
+    const double ahead = wheels ? wrap(error - wheels->turned) : error;
+    const double min_turn = wheel_min_speed_ / half_track;
+    const double max_turn = settings_.wheel_speed_limit > 0.0 ?
+      std::min(settings_.max_angular_speed, settings_.wheel_speed_limit / half_track) :
+      settings_.max_angular_speed;
+    // With the wheel speeds of the drive a turn runs at the top rate for as long as it can and
+    // comes down to the rate of the floor speed just before the target. A stop from there ends
+    // within a few hundredths of a radian of where it is meant to. One from a higher rate
+    // does not: the robot turns too far between two solves. The turn slows down when another
+    // solve at the top rate would leave less than that needs.
+    const auto slow_down = [&] {
+        const double floor_rate = wheel_min_speed_ / (0.5 * turn_track());
+        const double limit = (settings_.wheel_decel_limit > 0.0 ?
+          settings_.wheel_decel_limit : settings_.wheel_accel_limit) / (0.5 * turn_track());
+        const double reported = std::max(turn_direction_ * wheels->yaw_rate, 0.0);
+        const double now = turn_rate_after(
+          *wheels, reported, max_turn, settings_.turn_stop_delay);
+        const double later = turn_rate_after(
+          *wheels, reported, max_turn, solve_period_ + settings_.turn_stop_delay);
+        // The angle that goes by until the robot is down at the floor rate, if it is told to
+        // slow down at the next solve, and what a stop from there needs with a solve to spare.
+        const double slowing = 0.5 * (now + later) * solve_period_ +
+          settings_.turn_stop_delay * later +
+          (limit > 0.0 ? std::max(square(later) - square(floor_rate), 0.0) / (2.0 * limit) : 0.0);
+        const double reserve = run_on(floor_rate) + floor_rate * solve_period_;
+        return turn_direction_ * ahead - slowing <= reserve;
+      };
     if (maneuver_ == Maneuver::drive && (rotate_only || std::abs(error) > pi / 4.0)) {
       maneuver_ = Maneuver::brake;
     } else if (maneuver_ == Maneuver::turn) {
       // A sign change near half a turn is the angle wrapping, not the target being passed.
       const bool passed = error * turn_direction_ < 0.0 && std::abs(error) < pi / 2.0;
-      if (passed || (!rotate_only && std::abs(error) <= pi / 8.0)) {
+      if (wheels) {
+        turn_slowing_ = turn_slowing_ || slow_down();
+        // The robot turns on after a stop command. The turn ends with the solve whose stop
+        // leaves it closest to the target: this one, or the next one, by which the robot has
+        // turned on. A stop takes hold after its delay, at the yaw rate the robot has by then.
+        const double commanded = turn_slowing_ ? min_turn : max_turn;
+        const double reported = std::max(turn_direction_ * wheels->yaw_rate, 0.0);
+        const double rate = turn_rate_after(
+          *wheels, reported, commanded, settings_.turn_stop_delay);
+        const double later = turn_rate_after(
+          *wheels, reported, commanded, solve_period_ + settings_.turn_stop_delay);
+        const double left = turn_direction_ * ahead - run_on(rate);
+        const double left_later = turn_direction_ * ahead -
+          0.5 * (rate + later) * solve_period_ - run_on(later);
+        if (passed || left <= 0.0 || left + left_later <= 0.0) {
+          maneuver_ = Maneuver::brake;
+        }
+      } else if (passed || (!rotate_only && std::abs(error) <= pi / 8.0)) {
         maneuver_ = Maneuver::brake;
       }
     }
@@ -984,37 +1148,59 @@ std::optional<Solution> MppiCore::optimize(
       // wheels stop between driving and turning so that they start the next maneuver together.
       reset();
       const double creep = 0.5 * wheel_min_speed_;
-      if (std::abs(measured.v) > creep || half_track * std::abs(measured.omega) > creep) {
+      // A drive that reports its wheel speeds takes the next command once it has told both
+      // wheels to rest. It starts them when they stand.
+      const bool moving = wheels ? !wheels->resting :
+        std::abs(measured.v) > creep || half_track * std::abs(measured.omega) > creep;
+      if (moving) {
         return Solution{};
       }
-      if (rotate_only || std::abs(error) > pi / 8.0) {
+      if (wheels && rotate_only && std::abs(ahead) <= settings_.yaw_goal_tolerance) {
+        // The robot stands at the goal yaw. The pose that shows it there is yet to come.
+        return Solution{};
+      }
+      if (rotate_only || std::abs(ahead) > pi / 8.0) {
         maneuver_ = Maneuver::turn;
-        turn_direction_ = std::copysign(1.0, error);
+        turn_direction_ = std::copysign(1.0, ahead);
+        turn_slowing_ = wheels && slow_down();
       } else {
         maneuver_ = Maneuver::drive;
       }
     }
     if (maneuver_ == Maneuver::turn) {
       reset();
-      const double min_turn = wheel_min_speed_ / half_track;
-      const double max_turn = settings_.wheel_speed_limit > 0.0 ?
-        std::min(settings_.max_angular_speed, settings_.wheel_speed_limit / half_track) :
-        settings_.max_angular_speed;
       if (max_turn < min_turn) {
         return std::nullopt;
       }
-      // The direction is kept for the whole turn so the ESCs can complete acquisition.
-      const double rate = turn_direction_ * std::clamp(3.0 * std::abs(error), min_turn, max_turn);
+      // The direction is kept for the whole turn so the ESCs can complete acquisition. A turn
+      // that follows the measured pose slows down toward the target.
+      double rate = turn_direction_ * std::clamp(3.0 * std::abs(error), min_turn, max_turn);
+      if (wheels) {
+        rate = turn_direction_ * (turn_slowing_ ? min_turn : max_turn);
+      }
       if (costmap) {
         // The body swings around the base frame. The turn goes on while the poses it reaches
         // next are ones the robot may be on.
         if (!std::isfinite(here.collision) && !(here.margin > 0.0)) {
           return std::nullopt;
         }
+        double sweep = turn_lookahead_steps * std::abs(rate) * settings_.prediction_step;
+        if (wheels) {
+          // The robot is as far as it has turned since the pose, turns until the next solve
+          // and runs on after a stop that comes then. It may speed up meanwhile.
+          const double reported = std::max(turn_direction_ * wheels->yaw_rate, 0.0);
+          const double later = turn_rate_after(
+            *wheels, reported, std::abs(rate), solve_period_ + settings_.turn_stop_delay);
+          sweep = std::max(
+            sweep, turn_direction_ * wheels->turned + later * solve_period_ + run_on(later));
+        }
+        // Three steps of a turn at 1 rad/s are examined at three headings, as they were.
+        const int checks = std::max(
+          1, static_cast<int>(std::ceil(sweep / turn_check_step - 1e-9)));
         Clearance clearance(margin_limit(), here.margin);
-        for (int step = 1; step <= turn_lookahead_steps; ++step) {
-          const Pose ahead{pose.x, pose.y, pose.yaw + step * rate * settings_.prediction_step};
-          if (!std::isfinite(clearance.cost(costmap(ahead)))) {
+        for (int check = 1; check <= checks; ++check) {
+          const Pose swung{pose.x, pose.y, pose.yaw + turn_direction_ * sweep * check / checks};
+          if (!std::isfinite(clearance.cost(costmap(swung)))) {
             return std::nullopt;
           }
         }

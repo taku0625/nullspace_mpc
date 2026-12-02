@@ -311,6 +311,277 @@ Weave follow_straight_route(
   return weave;
 }
 
+// A drive like the Misachiya chassis with its sensorless ESCs, as its turns in place show it
+// (docs/drive-identification.md of misachiya_ws, 2026-12-02). A wheel at rest that is asked to
+// turn starts on the schedule of its ESC: it stands for 0.10 s and is at the start speed 0.45 s
+// after the request. The chassis holds it there until `hold` after the request, whatever the
+// command asks for, and then moves the wheel targets toward the command by one ratio within
+// its acceleration limit. A wheel that is to stop or to reverse slows down to the start speed
+// and is handed to the ESC, which stops it within 0.12 s after 0.03 s. A wheel starts again
+// 0.10 s later. The robot turns on a track that is wider than the configured one. Localization
+// delivers poses at 10 Hz, 0.13 s after it measured them.
+struct SensorlessDrive
+{
+  static constexpr double floor = 0.0754;  // m/s, the start speed of a wheel
+  static constexpr double host_accel = 0.264;
+  static constexpr double half_track = 0.14;  // The chassis turns commands into wheel speeds.
+  static constexpr double transport = 0.01;
+  static constexpr double compute = 0.003;
+  static constexpr double command_timeout = 0.30;
+  static constexpr double start_dead = 0.10;
+  static constexpr double start_ramp = 0.35;
+  static constexpr double idle = 0.10;
+  static constexpr double pose_period = 0.10;
+
+  enum class Phase {rest, starting, running, braking};
+
+  struct Wheel
+  {
+    Phase phase{Phase::rest};
+    double since{};
+    double target{};
+    double speed{};
+    double brake_from{};
+  };
+
+  struct Observation
+  {
+    double time;
+    Pose pose;
+  };
+
+  explicit SensorlessDrive(const Pose & start)
+  : pose(start), observations{{0.0, start}}, delivered{0.0, start}
+  {
+  }
+
+  void send(const VOmega & command, double at)
+  {
+    sent.push_back({at, command});
+  }
+
+  std::array<double, 2> targets() const
+  {
+    return {wheels[0].target, wheels[1].target};
+  }
+
+  bool held() const
+  {
+    return wheels[0].phase == Phase::starting || wheels[1].phase == Phase::starting;
+  }
+
+  double yaw_rate() const
+  {
+    return (wheels[1].speed - wheels[0].speed) / turn_track;
+  }
+
+  void step(double dt)
+  {
+    while (sent.size() > 1 && sent[1].first + transport <= time) {
+      sent.pop_front();
+    }
+    VOmega command;
+    if (!sent.empty() && sent.front().first + transport <= time &&
+      time < sent.front().first + transport + command_timeout)
+    {
+      command = sent.front().second;
+    }
+    const std::array<double, 2> wanted{
+      command.v - half_track * command.omega, command.v + half_track * command.omega};
+    for (std::size_t i = 0; i < wheels.size(); ++i) {
+      auto & wheel = wheels[i];
+      if (wheel.phase == Phase::braking && time - wheel.since >= stop_dead + brake + idle) {
+        wheel.phase = Phase::rest;
+      }
+      if (wheel.phase == Phase::rest && wanted[i] != 0.0) {
+        wheel = {Phase::starting, time, std::copysign(floor, wanted[i]), 0.0, 0.0};
+        ++starts;
+      }
+      if (wheel.phase == Phase::starting && wanted[i] * wheel.target <= 0.0) {
+        wheel = {Phase::braking, time, 0.0, wheel.speed, wheel.speed};
+      }
+      if (wheel.phase == Phase::starting && time - wheel.since >= hold) {
+        wheel.phase = Phase::running;
+      }
+    }
+    // Running wheels follow the command by one ratio. One that is to stop or to reverse slows
+    // down, and a wheel that starts keeps the other one from speeding up.
+    double slew = 1.0;
+    std::array<double, 2> goal{};
+    for (std::size_t i = 0; i < wheels.size(); ++i) {
+      const auto & wheel = wheels[i];
+      if (wheel.phase != Phase::running) {
+        continue;
+      }
+      goal[i] = wanted[i] * wheel.target <= 0.0 ? 0.0 : wanted[i];
+      if (held()) {
+        goal[i] = std::copysign(
+          std::min(std::abs(goal[i]), std::max(floor, std::abs(wheel.target))), goal[i]);
+      }
+      slew = std::max(slew, std::abs(goal[i] - wheel.target) / (host_accel * dt));
+    }
+    for (std::size_t i = 0; i < wheels.size(); ++i) {
+      auto & wheel = wheels[i];
+      if (wheel.phase == Phase::running) {
+        wheel.target += (goal[i] - wheel.target) / slew;
+        wheel.speed = wheel.target;
+        if (goal[i] == 0.0 && std::abs(wheel.target) < floor) {
+          wheel = {Phase::braking, time, 0.0, wheel.speed, wheel.speed};
+        }
+      } else if (wheel.phase == Phase::starting) {
+        wheel.speed = wheel.target *
+          std::clamp((time - wheel.since - start_dead) / start_ramp, 0.0, 1.0);
+      } else if (wheel.phase == Phase::braking) {
+        wheel.speed = wheel.brake_from *
+          (1.0 - std::clamp((time - wheel.since - stop_dead) / brake, 0.0, 1.0));
+      } else {
+        wheel.speed = 0.0;
+      }
+    }
+    const double forward = 0.5 * (wheels[0].speed + wheels[1].speed);
+    const double turn = yaw_rate();
+    const double heading = pose.yaw + 0.5 * dt * turn;
+    turned += std::abs(turn) * dt;
+    pose = {pose.x + dt * forward * std::cos(heading), pose.y + dt * forward * std::sin(heading),
+      wrap(pose.yaw + dt * turn)};
+    time += dt;
+    if (time + 1e-9 >= observations.back().time + pose_period) {
+      observations.push_back({time, pose});
+    }
+    // The velocity is what the controller node makes of the poses that have arrived.
+    while (!observations.empty() && observations.front().time + pose_latency <= time + 1e-9) {
+      const auto arrived = observations.front();
+      observations.pop_front();
+      const double span = arrived.time - delivered.time;
+      if (span > 0.0) {
+        const double change = wrap(arrived.pose.yaw - delivered.pose.yaw);
+        const double along = delivered.pose.yaw + 0.5 * change;
+        const VOmega instant{
+          ((arrived.pose.x - delivered.pose.x) * std::cos(along) +
+          (arrived.pose.y - delivered.pose.y) * std::sin(along)) / span, change / span};
+        const double weight = span / (0.12 + span);
+        velocity = {velocity.v + weight * (instant.v - velocity.v),
+          velocity.omega + weight * (instant.omega - velocity.omega)};
+      }
+      delivered = arrived;
+    }
+  }
+
+  double hold{0.85};  // s from the request until a starting wheel may leave the start speed
+  double turn_track{0.287};  // m on which the wheel speeds turn the robot
+  double stop_dead{0.03};  // s for which an ESC keeps a wheel at its speed before it stops it
+  double brake{0.12};  // s that an ESC takes to stop a wheel from its start speed
+  double pose_latency{0.13};  // s from a pose to its delivery
+  double time{};
+  Pose pose;
+  double turned{};  // rad the robot has turned, to either side
+  int starts{};  // Starts of a wheel so far.
+  std::array<Wheel, 2> wheels{};
+  std::deque<std::pair<double, VOmega>> sent;
+  std::deque<Observation> observations;
+  Observation delivered;  // The newest pose that localization has delivered.
+  VOmega velocity;
+};
+
+// The values that identify_drive_response gave for the turns in place of 2026-12-02.
+Settings identified_turns()
+{
+  Settings settings;
+  settings.wheel_speed_limit = 0.2827;
+  settings.wheel_accel_limit = settings.wheel_decel_limit = 0.264;
+  settings.turn_track_width = 0.287;
+  settings.turn_start_delay = 0.25;
+  settings.turn_stop_delay = 0.022;
+  settings.turn_stop_angle = 0.025;
+  return settings;
+}
+
+struct TurnRun
+{
+  bool drove{};  // The controller went on to drive, or reached the goal.
+  double turn_seconds{};  // Time until then.
+  // Heading of the robot once its last turn has run out: 0.3 s after the controller went on to
+  // drive, before the wheels have started forward, or at the goal.
+  double heading{};
+  double turned{};  // rad the robot turned in all.
+  int turns{};  // Turns in place that were commanded.
+  int reversals{};  // Turns that followed one to the other side.
+  double fastest{};  // Largest yaw rate of the robot.
+  double offset{};  // Largest distance from the route once the robot drives.
+  double seconds{};  // Time until the robot is a metre along the route or at the goal.
+  bool reached{};
+};
+
+// Lets the controller turn the drive in place and drive on along the route, or to the goal yaw.
+// With `report` the controller is told the wheel targets of the chassis, as the node does.
+// `late` gives the start of a wheel, counted from one, that the chassis holds for longer.
+TurnRun turn_on_sensorless_drive(
+  const Settings & settings, const std::vector<Pose> & route, SensorlessDrive drive, bool report,
+  const Costmap & costmap = {})
+{
+  MppiCore controller(settings);
+  controller.set_route(route);
+  const Pose start = drive.pose;
+  TurnRun run;
+  double side = 0.0;
+  bool turning = false;
+  bool driving = false;
+  for (int tick = 0; tick < 600; ++tick) {
+    const double command_time = drive.time + SensorlessDrive::compute;
+    const auto result = controller.solve(
+      drive.delivered.pose, drive.velocity, costmap, Timing{drive.delivered.time, command_time});
+    VOmega command;
+    if (result) {
+      command = result->command;
+      if (result->goal_reached && std::abs(drive.velocity.v) < 0.04 &&
+        std::abs(drive.velocity.omega) < 0.15)
+      {
+        run.reached = true;
+      }
+    }
+    controller.command_sent(command, command_time);
+    drive.send(command, command_time);
+    if (command.v == 0.0 && command.omega != 0.0) {
+      if (!turning) {
+        ++run.turns;
+        run.reversals += side * command.omega < 0.0;
+        side = command.omega;
+      }
+      turning = true;
+    } else {
+      turning = false;
+    }
+    if (!driving && (command.v > 0.0 || run.reached)) {
+      driving = true;
+      run.drove = true;
+      run.turn_seconds = drive.time;
+    }
+    for (int i = 0; i < 50; ++i) {
+      drive.step(0.001);
+      if (report && i % 20 == 19) {
+        controller.wheels_reported(drive.targets(), drive.held(), drive.time);
+      }
+      run.fastest = std::max(run.fastest, std::abs(drive.yaw_rate()));
+    }
+    if (!driving || drive.time <= run.turn_seconds + 0.3 + 1e-9) {
+      run.heading = drive.pose.yaw;
+    }
+    if (driving && !run.reached) {
+      run.offset = std::max(run.offset, route_error(route, drive.pose));
+    }
+    if (run.reached || (driving && distance(drive.pose, start) >= 1.0)) {
+      // The robot has come to rest by the time a goal counts as reached.
+      run.seconds = drive.time;
+      break;
+    }
+  }
+  if (run.reached) {
+    run.heading = drive.pose.yaw;
+  }
+  run.turned = drive.turned;
+  return run;
+}
+
 TEST(UnicycleMppi, AdvancesInBodyHeadingAndWrapsYaw)
 {
   const Pose pose{1.0, 2.0, pi / 2.0};
@@ -1317,6 +1588,261 @@ TEST(UnicycleMppi, FollowsAnEscThatLimitsOnlyTheAcceleration)
   EXPECT_LT(steady.yaw_rate_rms, 0.10);
   EXPECT_LT(3.0 * steady.heading_rms, weaving.heading_rms);
   EXPECT_EQ(steady.stops, 0);
+}
+SensorlessDrive sensorless_drive(const Pose & start, double hold = 0.85)
+{
+  SensorlessDrive drive(start);
+  drive.hold = hold;
+  return drive;
+}
+
+TEST(UnicycleMppi, EndsATurnInPlaceWhereTheRobotComesToRest)
+{
+  // The route leads away at an angle to the heading, so the robot turns in place first. A wheel
+  // start takes 0.85 s as a rule and twice as long now and then.
+  const auto route = straight_route(4.0);
+  const auto settings = identified_turns();
+  for (const double hold : {0.85, 1.7}) {
+    for (const double yaw : {-1.0, -1.57, 2.6, 3.1}) {
+      const auto run = turn_on_sensorless_drive(
+        settings, route, sensorless_drive({0.0, 0.0, yaw}, hold), true);
+      EXPECT_TRUE(run.drove) << yaw;
+      // With the wheel speeds of the drive the turn ends within three degrees of the route,
+      // in one go, whatever the start of the wheels took.
+      EXPECT_LT(std::abs(run.heading), 0.05) << yaw << " after a start of " << hold;
+      EXPECT_EQ(run.turns, 1);
+      EXPECT_LT(run.offset, 0.03);
+      const auto before = turn_on_sensorless_drive(
+        settings, route, sensorless_drive({0.0, 0.0, yaw}, hold), false);
+      EXPECT_TRUE(before.drove);
+      if (hold == 0.85) {
+        // It also goes on a quarter of a second sooner or more: the wheel targets tell when
+        // the wheels are to stand, before the poses show it.
+        EXPECT_LT(run.turn_seconds, before.turn_seconds - 0.25) << yaw;
+      }
+    }
+  }
+  // Without them a turn follows the poses, which are late, and ends where they are within
+  // 22.5 degrees of the route. While the chassis still holds the start speed, that is early.
+  const auto early = turn_on_sensorless_drive(
+    settings, route, sensorless_drive({0.0, 0.0, -1.0}, 1.7), false);
+  EXPECT_GT(std::abs(early.heading), 0.15);
+}
+
+TEST(UnicycleMppi, TurnsAtTheWheelSpeedLimitAndStillEndsAtTheTarget)
+{
+  const auto route = straight_route(4.0);
+  auto settings = identified_turns();
+  for (const double yaw : {-1.0, -1.57, 2.6, 3.1}) {
+    settings.max_angular_speed = 1.0;
+    const auto slow = turn_on_sensorless_drive(
+      settings, route, sensorless_drive({0.0, 0.0, yaw}), true);
+    // The wheel speed limit allows 2.02 rad/s. A stop from there runs on by a radian.
+    settings.max_angular_speed = 2.02;
+    const auto fast = turn_on_sensorless_drive(
+      settings, route, sensorless_drive({0.0, 0.0, yaw}), true);
+    EXPECT_TRUE(fast.drove);
+    EXPECT_LT(std::abs(fast.heading), 0.05) << yaw;
+    EXPECT_EQ(fast.turns, 1);
+    EXPECT_LE(fast.fastest, 2.02 * 0.28 / 0.287 + 1e-6);
+    if (std::abs(yaw) > 2.0) {
+      // A turn of more than a right angle gets to the limit and is over much sooner.
+      EXPECT_GT(fast.fastest, 1.9);
+      EXPECT_LT(fast.turn_seconds, slow.turn_seconds - 0.5) << yaw;
+    } else {
+      // A shorter one is over before the wheels are far past their start speed.
+      EXPECT_LT(fast.turn_seconds, slow.turn_seconds + 0.05) << yaw;
+    }
+  }
+  // A turn that follows the poses runs past the target at that rate and has to turn back.
+  const auto before = turn_on_sensorless_drive(
+    settings, route, sensorless_drive({0.0, 0.0, 2.6}), false);
+  EXPECT_GE(before.reversals, 1);
+}
+
+TEST(UnicycleMppi, TurnsToTheGoalYawInOneTurn)
+{
+  for (const double top : {1.0, 2.02}) {
+    auto settings = identified_turns();
+    settings.max_angular_speed = top;
+    for (const double yaw : {0.4, 1.0, 2.0, 3.0, -2.5}) {
+      const std::vector<Pose> route{{0.0, 0.0, 0.0}, {0.0, 0.0, yaw}};
+      const auto run = turn_on_sensorless_drive(settings, route, sensorless_drive({}), true);
+      EXPECT_TRUE(run.reached) << yaw;
+      EXPECT_LT(std::abs(wrap(run.heading - yaw)), 0.05) << yaw << " at up to " << top;
+      EXPECT_EQ(run.turns, 1) << yaw;
+      EXPECT_NEAR(run.turned, std::abs(yaw), 0.06);
+      if (top == 1.0 && std::abs(yaw) >= 1.0) {
+        // A turn that follows the poses stops when they are within the tolerance of the goal
+        // and comes to rest at its far edge.
+        const auto before = turn_on_sensorless_drive(
+          settings, route, sensorless_drive({}), false);
+        EXPECT_TRUE(before.reached);
+        EXPECT_GT(std::abs(wrap(before.heading - yaw)), 0.1) << yaw;
+      }
+    }
+  }
+}
+
+TEST(UnicycleMppi, KeepsToATurnOfARobotThatDiffersFromItsValues)
+{
+  const auto route = straight_route(4.0);
+  const auto turn = [&](const Settings & settings, SensorlessDrive drive) {
+      double worst = 0.0;
+      for (const double yaw : {-0.9, -1.57, 2.6}) {
+        for (const double hold : {0.85, 1.4}) {
+          drive.pose = {0.0, 0.0, yaw};
+          drive.observations = {{0.0, drive.pose}};
+          drive.delivered = {0.0, drive.pose};
+          drive.hold = hold;
+          const auto run = turn_on_sensorless_drive(settings, route, drive, true);
+          EXPECT_TRUE(run.drove);
+          EXPECT_EQ(run.turns, 1);
+          worst = std::max(worst, std::abs(run.heading));
+        }
+      }
+      return worst;
+    };
+  for (const double top : {1.0, 2.02}) {
+    auto settings = identified_turns();
+    settings.max_angular_speed = top;
+    // ESCs that take twice as long to stop a wheel, or hardly any time.
+    SensorlessDrive drive({});
+    drive.brake = 0.24;
+    drive.stop_dead = 0.06;
+    EXPECT_LT(turn(settings, drive), 0.09);
+    drive.brake = 0.02;
+    drive.stop_dead = 0.0;
+    EXPECT_LT(turn(settings, drive), 0.05);
+    // A floor on which the robot turns on another track.
+    drive = SensorlessDrive({});
+    drive.turn_track = 0.30;
+    EXPECT_LT(turn(settings, drive), 0.05);
+    drive.turn_track = 0.275;
+    EXPECT_LT(turn(settings, drive), 0.05);
+    // Poses that arrive later or sooner. Their stamps tell how old they are.
+    drive = SensorlessDrive({});
+    drive.pose_latency = 0.25;
+    EXPECT_LT(turn(settings, drive), 0.05);
+    drive.pose_latency = 0.05;
+    EXPECT_LT(turn(settings, drive), 0.05);
+    // Wheels that slow down more slowly than the controller is told get the turn to its end
+    // a little later.
+    settings.wheel_decel_limit = 0.8 * 0.264;
+    EXPECT_LT(turn(settings, SensorlessDrive({})), 0.05);
+    // Without the values of a recording the turn ends on the wheel speeds and the age of the
+    // poses alone.
+    settings = identified_turns();
+    settings.max_angular_speed = top;
+    settings.turn_track_width = settings.turn_start_delay = 0.0;
+    settings.turn_stop_delay = settings.turn_stop_angle = 0.0;
+    EXPECT_LT(turn(settings, SensorlessDrive({})), 0.08);
+  }
+}
+
+TEST(UnicycleMppi, FollowsTheMeasuredPoseAgainWhenTheReportsOfTheDriveEnd)
+{
+  auto settings = identified_turns();
+  MppiCore controller(settings);
+  controller.set_route(straight_route(4.0));
+  SensorlessDrive drive({0.0, 0.0, 2.6});
+  bool drove = false;
+  double fastest_command = 0.0;
+  for (int tick = 0; tick < 200 && !drove; ++tick) {
+    const double command_time = drive.time + SensorlessDrive::compute;
+    const auto result = controller.solve(
+      drive.delivered.pose, drive.velocity, {}, Timing{drive.delivered.time, command_time});
+    ASSERT_TRUE(result);
+    controller.command_sent(result->command, command_time);
+    drive.send(result->command, command_time);
+    drove = result->command.v > 0.0;
+    if (drive.time > 1.5) {
+      fastest_command = std::max(fastest_command, std::abs(result->command.omega));
+    }
+    for (int i = 0; i < 50; ++i) {
+      drive.step(0.001);
+      // The state of the chassis stops arriving a second into the turn.
+      if (i % 20 == 19 && drive.time < 1.0) {
+        controller.wheels_reported(drive.targets(), drive.held(), drive.time);
+      }
+    }
+  }
+  // The turn goes on by the poses, which slows it down toward the target, and ends.
+  EXPECT_TRUE(drove);
+  EXPECT_LT(std::abs(drive.pose.yaw), 0.45);
+  EXPECT_NEAR(fastest_command, 1.0, 1e-9);
+
+  // Reports that are not numbers, and ones from before the last, are left out or start anew.
+  MppiCore other(settings);
+  other.set_route(straight_route(4.0));
+  other.wheels_reported({std::nan(""), 0.0}, false, 0.0);
+  other.wheels_reported({0.0, 0.0}, false, 5.0);
+  other.wheels_reported({-0.0754, 0.0754}, true, 4.0);
+  const auto first = other.solve({0.0, 0.0, 2.6}, {}, {}, Timing{4.0, 4.01});
+  ASSERT_TRUE(first);
+  // The wheels of this report turn, so the robot is not at rest yet for a turn to begin.
+  EXPECT_EQ(first->command.omega, 0.0);
+  EXPECT_THROW(
+    MppiCore([] {auto bad = identified_turns(); bad.turn_stop_angle = -0.1; return bad;} ()),
+    std::invalid_argument);
+}
+
+TEST(UnicycleMppi, EndsATurnBeforeItRunsOnIntoAnObstacle)
+{
+  // The route leaves to the left, and a post stands where the front of the body would swing to.
+  std::vector<Pose> route;
+  for (int i = 0; i <= 50; ++i) {
+    route.push_back({0.0, 0.04 * i, pi / 2.0});
+  }
+  // The body is within the margin of the post at headings of 0.94 rad and more. The way
+  // around the post leads off to the left of it, and the robot starts 1.2 rad before the
+  // margin, so it is up to speed when it gets there.
+  const auto beside = margin_costmap({{0.20, 0.50}});
+  const Pose start{0.0, 0.0, -0.3};
+  ASSERT_TRUE(std::isfinite(beside(start).collision));
+  ASSERT_EQ(beside({0.0, 0.0, 0.9}).margin, 0.0);
+  ASSERT_GT(beside({0.0, 0.0, 1.0}).margin, 0.0);
+  const auto blocked = [&](double top, bool report) {
+      auto settings = identified_turns();
+      settings.max_angular_speed = top;
+      MppiCore controller(settings);
+      controller.set_route(route);
+      SensorlessDrive drive(start);
+      double deepest = 0.0;
+      double fastest = 0.0;
+      for (int tick = 0; tick < 160; ++tick) {
+        const double command_time = drive.time + SensorlessDrive::compute;
+        const auto result = controller.solve(
+          drive.delivered.pose, drive.velocity, beside, Timing{drive.delivered.time, command_time});
+        // Without a way that keeps clear the node sends a stop.
+        const VOmega command = result ? result->command : VOmega{};
+        if (report) {
+          EXPECT_EQ(command.v, 0.0);  // The way round stays shut, so the robot does not drive.
+        }
+        controller.command_sent(command, command_time);
+        drive.send(command, command_time);
+        for (int i = 0; i < 50; ++i) {
+          drive.step(0.001);
+          if (report && i % 20 == 19) {
+            controller.wheels_reported(drive.targets(), drive.held(), drive.time);
+          }
+          deepest = std::max(deepest, beside(drive.pose).margin);
+          fastest = std::max(fastest, drive.yaw_rate());
+        }
+      }
+      return std::tuple{deepest, drive.pose.yaw, fastest};
+    };
+  // The robot stops short of the margin of the post, at the top rate of the controller and at
+  // the one that the wheel speed limit allows, from which it runs on for most of a radian.
+  for (const double top : {1.0, 2.02}) {
+    const auto [deepest, yaw, fastest] = blocked(top, true);
+    EXPECT_EQ(deepest, 0.0) << top;
+    EXPECT_GT(yaw, 0.0) << top;
+    EXPECT_LT(yaw, 0.94) << top;
+    EXPECT_GT(fastest, top == 1.0 ? 0.9 : 1.2) << top;
+  }
+  // A turn that looks three steps ahead of a late pose runs on into the margin at that rate.
+  EXPECT_GT(std::get<0>(blocked(2.02, false)), 0.0);
 }
 }  // namespace
 }  // namespace mppi_unicycle
