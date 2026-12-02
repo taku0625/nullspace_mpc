@@ -164,8 +164,8 @@ public:
           }
         });
       RCLCPP_INFO(
-        get_logger(), "Collision costmap %s looked up at %zu points on the body axis, detours "
-        "up to %.2f m beside the route examined %.2f m ahead", costmap_topic.c_str(),
+        get_logger(), "Collision costmap %s looked up at %zu points on the body axis, D* Lite "
+        "detours up to %.2f m beside the route examined %.2f m ahead", costmap_topic.c_str(),
         collision_offsets_.size(), settings_.detour_max_offset, settings_.detour_range);
     }
     const auto interval = positive_parameter(*this, "control_interval", 0.05);
@@ -373,8 +373,8 @@ private:
         arrow.color.a = 1.0f;
         arrows.markers.push_back(arrow);
       }
-      // The route as it is followed around obstacles.
-      const auto detour = core_.detour();
+      // The way that is followed around obstacles instead of the route.
+      const auto & detour = core_.detour();
       if (detour.size() > 1) {
         auto line = prediction_marker(stamp, "detour", 0, 0.3);
         line.type = Marker::LINE_STRIP;

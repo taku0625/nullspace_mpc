@@ -92,21 +92,12 @@ them. Here the route is a recording, and nothing replans it. Three parts replace
   the circles cover the body. The default `[0.0]` looks only at the base frame.
 - **Detour.** The collision cost alone does not take the robot around an obstacle on the
   route. Slowing down costs less than leaving the route, and at the wheel speed floor the
-  robot cannot turn, so it stops in front of the obstacle. Before each solve the route up to
-  `detour_range` ahead of the robot is therefore sampled every 0.1 m, and each sample may
-  move sideways in steps of 0.05 m up to `detour_max_offset`. The cheapest sequence of
-  offsets is followed instead of the recorded route: an offset costs its size, a cell with
-  collision cost is charged steeply towards the lethal cost, lethal cells are not entered,
-  and the offset changes by one step per sample at most, which gives ramps of 1 in 2. A
-  term for the distance from the detour of the previous solve keeps the side once chosen.
-  The detour starts beside the robot, at an offset the robot can reach sideways without
-  crossing a lethal cell, so it never continues behind a wall the robot is passing.
-  The detour passes outside the graded cost when there is room, through the middle of a
-  gap that is too narrow for that, and around a gap that is narrower still. It returns to
-  the route behind the obstacle and ends on the recorded goal. Where no way exists it leads
-  as far as the robot can go. Without cost on the route the route is followed as recorded,
-  and the commands are the same as without a costmap. Either parameter at zero switches the
-  detours off.
+  robot cannot turn, so it stops in front of the obstacle. Where the route up to
+  `detour_range` ahead of the robot has collision cost, D* Lite therefore searches a way
+  around it, up to `detour_max_offset` beside the route, and the robot follows that way
+  instead of the recorded route. [Detour search](#detour-search) describes it. Without cost
+  on the route the route is followed as recorded, and the commands are the same as without
+  a costmap. Either parameter at zero switches the detours off.
 - **Margin.** A robot outside of every margin enters none: a predicted pose in a margin
   rejects its sample, like one on a lethal cell. A robot that stands within a margin can leave
   it. Somebody stepped up to it, or stood behind it when the route was started. Its rollouts
@@ -149,6 +140,54 @@ them. Here the route is a recording, and nothing replans it. Three parts replace
 While a detour is followed, the distance cost refers to the detour instead of the
 `distance_error` layer, and the stops and turns in place refer to it as well. The route
 progress and the goal still follow the recorded route.
+
+### Detour search
+
+The way around obstacles is searched with D* Lite (S. Koenig and M. Likhachev, "D* Lite",
+AAAI 2002) on a lattice that follows the route.
+
+- **Lattice.** The route has a column of nodes every 0.1 m, and a column has a node every
+  0.05 m across the route, up to `detour_max_offset` on both sides. A node stands for the
+  robot at that place with the heading of the route, and takes its collision cost from the
+  costmap there.
+- **Steps.** A way leads from a node to the next column, at the same offset or one node
+  aside, which gives ramps of 1 in 2. It can also step sideways within a column, and it never
+  leads back along the route. The robot turns in place to follow a step sideways, so such a
+  step counts three times its length. It is taken only where the ramps are blocked, as with
+  an obstacle right in front of the robot.
+- **Cost.** A way costs the length of each step times the weight of the node it enters.
+  The cheapest way is followed.
+
+  | Part of the weight | Effect |
+  | --- | --- |
+  | 1 | The length of the way counts |
+  | 10 for each metre of offset from the route | The way returns to the route behind an obstacle |
+  | `31 * cost / (1 - cost)` for a collision cost from 0 to 1 | The way passes outside the graded cost when there is room, through the middle of a gap that is too narrow for that, and around a gap that is narrower still |
+  | 8 for each metre away from the detour of the solve before | The way keeps the side once chosen while both stay open |
+
+  A node on a lethal cell or within a margin is not entered.
+- **Start.** The way starts at the node beside the robot. Every node after it is one that may
+  be entered, so the way never continues behind a wall the robot is passing.
+- **Range.** The nodes up to `detour_range` ahead of the robot take their cost from the
+  costmap in every solve. The lattice is four ranges long. Its nodes behind the examined
+  range count as free until the robot gets there, as unknown ground does in D* Lite, so a
+  way goes on behind the range and returns to the route there. At the last sample of the
+  route a way arrives only on the route: the route ends where it was recorded.
+- **Repair.** D* Lite searches from the far end of the lattice back to the robot and keeps
+  the cost to arrive from every node it has looked at. In the next solve it works out again
+  only the costs that a changed node or the new place of the robot reaches. The search starts
+  with the first solve that finds cost on the route and ends when the route is free and the
+  robot is back on it. A new lattice is laid when the examined range reaches the end of the
+  one before. In the test with one obstacle 2 m ahead, the first search works out the cost of
+  about 1300 nodes. While the obstacle stands still, nine solves in ten work out none. With
+  the obstacle seen 4 cm to either side from solve to solve, a solve works out about 170.
+- **No way.** Where no way arrives behind the obstacles, the detour leads to the farthest
+  sample of the route that the robot can get to. With an obstacle on the route in front of a
+  blocked passage, the robot passes the obstacle and stops in front of the passage.
+
+With the default parameters a detour has 41 offsets, and the costmap is looked up at
+41 * 26 nodes in each solve while a detour is searched. `test/test_d_star_lite.cpp` compares
+the search with Dijkstra's algorithm on random lattices.
 
 The costmap must reach `hypot(detour_range + largest offset of collision_offsets,
 detour_max_offset)` from the robot, or the part of a detour outside it counts as blocked. The

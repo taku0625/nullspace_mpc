@@ -702,6 +702,68 @@ TEST(UnicycleMppi, DetoursAroundAnObstacleOnTheRoute)
   }
 }
 
+TEST(UnicycleMppi, RepairsTheSearchForADetourInsteadOfStartingItAnew)
+{
+  struct Work
+  {
+    std::size_t first{};  // Nodes the first search of the detour worked out.
+    std::vector<std::size_t> later;  // The same for every solve after it with a search.
+    double mean() const
+    {
+      double sum = 0.0;
+      for (const auto count : later) {
+        sum += static_cast<double>(count);
+      }
+      return sum / static_cast<double>(later.size());
+    }
+  };
+  const auto pass = [](double scatter) {
+      MppiCore controller(Settings{});
+      controller.set_route(straight_route(5.0));
+      EXPECT_EQ(controller.detour_expansions(), 0u);
+      Work work;
+      Pose pose;
+      VOmega command;
+      bool searched = false;
+      for (int tick = 0; tick < 1600; ++tick) {
+        const auto result = controller.solve(
+          pose, command, obstacle_costmap({{2.0, scatter * (tick % 3 - 1)}}));
+        EXPECT_TRUE(result);
+        if (!result || result->goal_reached) {
+          break;
+        }
+        if (!searched) {
+          searched = true;
+          work.first = controller.detour_expansions();
+        } else if (!controller.detour().empty()) {
+          work.later.push_back(controller.detour_expansions());
+        }
+        command = result->command;
+        pose = advance(pose, command, control_interval);
+      }
+      EXPECT_GT(pose.x, 4.8);
+      // Behind the obstacle the route is followed as recorded, and nothing is searched.
+      EXPECT_TRUE(controller.detour().empty());
+      EXPECT_EQ(controller.detour_expansions(), 0u);
+      return work;
+    };
+
+  // While the obstacle stays where it is, most solves find the costs they need in place.
+  const auto still = pass(0.0);
+  EXPECT_GT(still.first, 300u);
+  ASSERT_GT(still.later.size(), 200u);
+  EXPECT_GT(
+    std::count(still.later.begin(), still.later.end(), 0u),
+    static_cast<long>(still.later.size() * 8 / 10));
+  EXPECT_LT(still.mean(), 0.05 * static_cast<double>(still.first));
+  // An obstacle that is seen a few centimetres to either side in turn changes the costs
+  // around it in every solve. Repairing them is still far less work than a new search.
+  const auto scattered = pass(0.04);
+  EXPECT_GT(scattered.first, 300u);
+  ASSERT_GT(scattered.later.size(), 200u);
+  EXPECT_LT(scattered.mean(), 0.3 * static_cast<double>(scattered.first));
+}
+
 TEST(UnicycleMppi, KeepsTheSideOfADetourWhileTheObstacleMoves)
 {
   MppiCore controller(Settings{});
@@ -791,6 +853,142 @@ TEST(UnicycleMppi, KeepsADetourOnTheSideOfAWallTheRobotIsOn)
   EXPECT_GT(closest, lethal_distance);
   EXPECT_GT(widest, 0.37 + lethal_distance);
   EXPECT_LT(distance(pose, route.back()), 0.11);
+}
+
+TEST(UnicycleMppi, StepsSidewaysAroundAnObstacleRightInFrontOfIt)
+{
+  // The obstacle stands so close that no ramp from the robot keeps clear of it.
+  const std::vector<std::array<double, 2>> obstacle{{0.6, 0.0}};
+  const auto costmap = obstacle_costmap(obstacle);
+  MppiCore controller(Settings{});
+  const auto route = straight_route(5.0);
+  controller.set_route(route);
+  Pose pose;
+  ASSERT_TRUE(std::isfinite(costmap(pose).collision));
+  const auto first = controller.solve(pose, {}, costmap);
+  ASSERT_TRUE(first);
+  // The way leaves the route sideways from where the robot stands, and leads on beside the
+  // obstacle from there. The robot turns in place to follow it.
+  const auto start = controller.detour();
+  ASSERT_GT(start.size(), 6u);
+  EXPECT_EQ(start[0].x, pose.x);
+  EXPECT_EQ(start[0].y, pose.y);
+  std::size_t sideways = 0;
+  while (sideways + 1 < start.size() && start[sideways + 1].x == start[0].x) {
+    ++sideways;
+    EXPECT_NEAR(std::abs(start[sideways].y), 0.05 * sideways, 1e-9);
+  }
+  EXPECT_GE(sideways, 3u);
+  for (std::size_t i = sideways + 1; i < start.size(); ++i) {
+    EXPECT_NEAR(start[i].x - start[i - 1].x, 0.1, 1e-9);
+    EXPECT_LE(std::abs(start[i].y - start[i - 1].y), 0.05 + 1e-9);
+    EXPECT_TRUE(std::isfinite(costmap(start[i]).collision));
+  }
+  EXPECT_EQ(start.back().y, 0.0);
+  EXPECT_EQ(first->command.v, 0.0);
+  EXPECT_NE(first->command.omega, 0.0);
+
+  double closest = obstacle_distance(obstacle, pose), widest = 0.0;
+  const double nearest_start = closest;
+  EXPECT_TRUE(drive(controller, pose, 90.0, costmap, [&](const Pose & at, const VOmega & command) {
+      closest = std::min(closest, obstacle_distance(obstacle, at));
+      widest = std::max(widest, std::abs(at.y));
+      EXPECT_GE(command.v, 0.0);
+    }));
+  // The robot comes no closer to the obstacle than it was, and passes outside its cost.
+  EXPECT_GT(closest, nearest_start - 0.01);
+  EXPECT_GT(widest, lethal_distance + graded_distance - 0.03);
+  EXPECT_LT(widest, lethal_distance + graded_distance + 0.08);
+  EXPECT_LT(distance(pose, route.back()), 0.11);
+  EXPECT_TRUE(controller.detour().empty());
+}
+
+TEST(UnicycleMppi, PassesAnObstacleOnTheWayToABlockedRoute)
+{
+  // An obstacle on the route and, behind it, a wall across the route that is wider than the
+  // largest detour. No way leads past the wall, so the detour leads around the obstacle and
+  // as far as the robot gets.
+  const std::vector<std::array<double, 2>> obstacle{{1.0, 0.0}};
+  std::vector<std::array<double, 2>> points = obstacle;
+  for (int i = -30; i <= 30; ++i) {
+    points.push_back({3.2, 0.1 * i});
+  }
+  const auto costmap = obstacle_costmap(points);
+  MppiCore controller(Settings{});
+  controller.set_route(straight_route(5.0));
+  Pose pose;
+  double closest = std::numeric_limits<double>::infinity(), widest = 0.0;
+  bool led_around = false;
+  EXPECT_FALSE(drive(controller, pose, 90.0, costmap, [&](const Pose & at, const VOmega &) {
+      closest = std::min(closest, obstacle_distance(points, at));
+      widest = std::max(widest, std::abs(at.y));
+      if (at.x < 0.3) {
+        // The way around the obstacle ends in front of the wall.
+        const auto & detour = controller.detour();
+        led_around = led_around || (!detour.empty() && detour.back().x > 1.5 &&
+        detour.back().x < 3.2 - lethal_distance);
+      }
+    }));
+  EXPECT_TRUE(led_around);
+  EXPECT_GT(closest, lethal_distance);
+  EXPECT_GT(widest, lethal_distance + graded_distance - 0.03);
+  // The robot stands in front of the wall, back on the route.
+  EXPECT_GT(pose.x, 2.3);
+  EXPECT_LT(pose.x, 3.2 - lethal_distance - 0.22);
+  EXPECT_LT(std::abs(pose.y), 0.05);
+  EXPECT_FALSE(controller.solve(pose, {}, costmap));
+}
+
+TEST(UnicycleMppi, FollowsADetourAlongAnObstacleLongerThanTheLatticeOfItsSearch)
+{
+  // A fence beside the route, close enough to put cost on it, over 12 m. The search for the
+  // way along it starts once and goes on, across the ends of the lattices it is laid on.
+  const double fence = 0.40, begin = 1.0, end = 13.0;
+  const auto fence_distance = [&](const Pose & pose) {
+      double closest = std::numeric_limits<double>::infinity();
+      for (const double along : {-0.01, 0.22}) {
+        const double x = pose.x + along * std::cos(pose.yaw);
+        const double y = pose.y + along * std::sin(pose.yaw);
+        closest = std::min(closest, std::hypot(x - std::clamp(x, begin, end), y - fence));
+      }
+      return closest;
+    };
+  const Costmap costmap = [&](const Pose & pose) {
+      const double distance = fence_distance(pose);
+      MapCost cost;
+      if (distance <= lethal_distance) {
+        cost.collision = std::numeric_limits<double>::infinity();
+      } else if (distance < lethal_distance + graded_distance) {
+        cost.collision = 0.98 * (1.0 - (distance - lethal_distance) / graded_distance);
+      }
+      return cost;
+    };
+  MppiCore controller(Settings{});
+  const auto route = straight_route(15.0);
+  controller.set_route(route);
+  Pose pose;
+  double closest = std::numeric_limits<double>::infinity();
+  double leftmost = -closest, rightmost = closest;
+  int stops = 0, lost = 0;
+  bool moving = false;
+  EXPECT_TRUE(drive(controller, pose, 150.0, costmap, [&](const Pose & at, const VOmega & command) {
+      closest = std::min(closest, fence_distance(at));
+      stops += moving && command.v == 0.0;
+      moving = command.v > 0.0;
+      if (at.x > 2.0 && at.x < 12.0) {
+        lost += controller.detour().empty();
+        leftmost = std::max(leftmost, at.y);
+        rightmost = std::min(rightmost, at.y);
+      }
+    }));
+  EXPECT_EQ(lost, 0);
+  EXPECT_EQ(stops, 0);
+  // The robot keeps outside the cost of the fence, and no farther from the route than that.
+  EXPECT_GT(closest, lethal_distance + graded_distance - 0.03);
+  EXPECT_LT(leftmost, fence - lethal_distance - graded_distance + 0.03);
+  EXPECT_GT(rightmost, fence - lethal_distance - graded_distance - 0.08);
+  EXPECT_LT(distance(pose, route.back()), 0.11);
+  EXPECT_TRUE(controller.detour().empty());
 }
 
 TEST(UnicycleMppi, StopsInFrontOfABlockedRouteAndFollowsItAsRecordedWithoutDetours)
