@@ -54,7 +54,8 @@ public:
   bool plan(int column, int row);
   // The nodes of the way of the last plan(), the start first.
   const std::vector<Node> & way() const {return way_;}
-  // Whether that way arrives in the last column, and its cost if it does.
+  // Whether that way arrives in the last column, and its cost. The cost of a way that does
+  // not arrive includes the price of ending early, which is above the cost of any that does.
   bool arrives() const;
   double cost() const;
   // Nodes whose cost the last plan() worked out anew.
