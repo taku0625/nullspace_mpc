@@ -11,6 +11,12 @@ runs in every control cycle. Where no trajectory keeps clear of the obstacles,
 the command of that cycle is a stop, and the route goes on with the first
 cycle that finds one.
 
+The route path stamp is the minimum reference version for that action. The reference
+costmap is generated from the current passage of the route, cropped around its progress.
+Newer versions move that reference window while the action continues. A delayed grid older
+than the accepted grid or the action's initial reference version is ignored. A return starts
+with its own reference version, so the outbound grid cannot supply its distance or yaw costs.
+
 ## Solver
 
 The solver is the MPPI of the original `mppi_3d` package with the state

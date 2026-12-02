@@ -136,6 +136,13 @@ public:
           grid_map::GridMapRosConverter::fromMessage(message, map) &&
           map.exists(distance_layer) && map.exists(yaw_layer) && (map.getSize() > 0).all())
         {
+          // Reference paths carry increasing versions. Never replace a newer grid with a
+          // delayed one, or use a grid from before the current route section was dispatched.
+          if ((reference_ && map.getTimestamp() < reference_->getTimestamp()) ||
+            (goal_ && map.getTimestamp() < static_cast<std::uint64_t>(route_stamp_)))
+          {
+            return;
+          }
           outside_reference_distance_ = map[distance_layer].maxCoeff();
           reference_ = std::move(map);
         } else {
@@ -439,7 +446,8 @@ private:
       finish("Canceled the recorded route");
       return;
     }
-    if (!reference_ || reference_->getTimestamp() != route_stamp_) {
+    // A moving reference window can advance its version while this action stays active.
+    if (!reference_ || reference_->getTimestamp() < static_cast<std::uint64_t>(route_stamp_)) {
       wait_for_input("The reference costmap for the recorded path is unavailable");
       return;
     }
