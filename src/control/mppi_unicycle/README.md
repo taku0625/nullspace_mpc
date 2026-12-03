@@ -4,9 +4,9 @@ The recorded-route controller takes a `FollowPath` action and a matching
 `/reference_costmap` from the Misachiya navigation launch. It uses live
 `map → base_link` TF and publishes `geometry_msgs/msg/TwistStamped` to
 `/cmd_vel`. The action server stops the chassis on completion, cancellation,
-stale localization or collision data, and loss of route progress. While the
-route is active and its inputs are fresh, MPPI evaluates trajectories every
-control cycle. When no trajectory keeps clear of the obstacles, it commands a
+stale localization or collision data. While the route is active and its inputs
+are fresh, MPPI evaluates trajectories every control cycle. When no trajectory
+keeps clear of the obstacles, it commands a
 stop and solves again on the next cycle.
 
 ## Solver
@@ -136,8 +136,8 @@ including its endpoints. The search can resume after the interval.
   drives on with the first one that finds a trajectory. Every 5 s the node warns `No trajectory keeps clear of the obstacles: ...`
   with the reason: every sampled trajectory runs into an obstacle, the robot stands within a
   margin and every sampled trajectory leads closer to an obstacle, or the robot stands on a
-  lethal cell. `stall_timeout` (8 s) ends a route only when the robot does not move on
-  commands that would move it.
+  lethal cell. A stationary robot keeps its route and MPPI continues solving while
+  localization and the other navigation inputs remain fresh.
 
 ### No-detour zones
 

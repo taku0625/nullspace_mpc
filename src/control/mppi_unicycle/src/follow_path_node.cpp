@@ -67,7 +67,6 @@ public:
     drive_state_timeout_(positive_parameter(*this, "drive_state_timeout", 0.4)),
     startup_timeout_(positive_parameter(*this, "startup_timeout", 2.0)),
     pose_timeout_(positive_parameter(*this, "pose_timeout", 0.4)),
-    stall_timeout_(positive_parameter(*this, "stall_timeout", 8.0)),
     visualization_interval_(positive_parameter(*this, "visualization_interval", 0.2)),
     compensate_pose_age_(declare_parameter("compensate_pose_age", false)),
     collision_offsets_(collision_offsets(*this)),
@@ -143,7 +142,7 @@ public:
         end_ = *pending_end_;
         pending_end_.reset();
         localization_.reset();
-        progress_pose_.reset();
+        tracking_ = false;
         started_ = Clock::now();
       });
 
@@ -465,7 +464,7 @@ private:
 
   void wait_for_input(const std::string & message)
   {
-    if (progress_pose_ ||
+    if (tracking_ ||
       std::chrono::duration<double>(Clock::now() - started_).count() > startup_timeout_)
     {
       finish(message);
@@ -583,21 +582,8 @@ private:
       return;
     }
 
-    // The stall timeout is for a chassis that does not follow its commands. A robot that
-    // is sent a stop because of an obstacle is not expected to move.
     const auto command = result ? result->command : VOmega{};
-    const auto time = Clock::now();
-    if (camera_stop_ || (command.v == 0.0 && command.omega == 0.0) ||
-      !progress_pose_ || distance(pose, *progress_pose_) >= 0.05 ||
-      std::abs(wrap(pose.yaw - progress_pose_->yaw)) >= 0.15)
-    {
-      progress_pose_ = pose;
-      last_progress_ = time;
-    } else if (std::chrono::duration<double>(time - last_progress_).count() > stall_timeout_) {
-      const auto reason = drive_state_ ? " (chassis: " + drive_state_->reason + ")" : "";
-      finish("The chassis stopped making progress along the recorded route" + reason);
-      return;
-    }
+    tracking_ = true;
 
     if (blocked) {
       RCLCPP_WARN_THROTTLE(
@@ -613,7 +599,7 @@ private:
   const Settings settings_;
   MppiCore core_;
   const std::string base_;
-  const double wheel_radius_, drive_state_timeout_, startup_timeout_, pose_timeout_, stall_timeout_;
+  const double wheel_radius_, drive_state_timeout_, startup_timeout_, pose_timeout_;
   const double visualization_interval_;
   const bool compensate_pose_age_;
   const std::vector<double> collision_offsets_;
@@ -627,8 +613,8 @@ private:
   grid_map::Time route_stamp_{};
   Pose end_;
   std::optional<Localization> localization_;
-  std::optional<Pose> progress_pose_;
-  Clock::time_point started_, last_progress_, samples_published_;
+  bool tracking_{};
+  Clock::time_point started_, samples_published_;
   std::optional<grid_map::GridMap> reference_;
   double outside_reference_distance_{};
   grid_map::GridMap collision_;
