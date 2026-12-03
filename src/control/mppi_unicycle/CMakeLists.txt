@@ -24,7 +24,7 @@ rosidl_generate_interfaces(${PROJECT_NAME}
   DEPENDENCIES nav_msgs
 )
 
-add_library(mppi_unicycle_core STATIC src/core.cpp)
+add_library(mppi_unicycle_core STATIC src/core.cpp src/d_star_lite.cpp)
 target_compile_features(mppi_unicycle_core PUBLIC cxx_std_17)
 target_include_directories(mppi_unicycle_core PUBLIC include)
 target_link_libraries(mppi_unicycle_core PRIVATE OpenMP::OpenMP_CXX)
@@ -42,6 +42,8 @@ if(BUILD_TESTING)
   find_package(ament_cmake_gtest REQUIRED)
   ament_add_gtest(test_core test/test_core.cpp)
   target_link_libraries(test_core mppi_unicycle_core)
+  ament_add_gtest(test_d_star_lite test/test_d_star_lite.cpp)
+  target_link_libraries(test_d_star_lite mppi_unicycle_core)
   ament_add_gtest(test_collision_grid test/test_collision_grid.cpp)
   target_include_directories(test_collision_grid PRIVATE src)
   ament_target_dependencies(test_collision_grid grid_map_core)

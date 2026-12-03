@@ -654,6 +654,147 @@ TEST(UnicycleMppi, PredictsTrajectoriesForVisualization)
   EXPECT_TRUE(controller.elite_trajectories(10).empty());
 }
 
+TEST(UnicycleMppi, DetoursAroundAnObstacleOnTheRoute)
+{
+  for (const double across : {0.0, 0.15, -0.2}) {
+    SCOPED_TRACE(across);
+    MppiCore controller(Settings{});
+    const auto route = straight_route(5.0);
+    controller.set_route(route);
+    const std::vector<std::array<double, 2>> obstacle{{2.0, across}};
+    const auto costmap = obstacle_costmap(obstacle);
+
+    Pose pose;
+    double closest = std::numeric_limits<double>::infinity(), widest = 0.0;
+    int stops = 0;
+    bool moving = false, detoured = false;
+    EXPECT_TRUE(drive(controller, pose, 90.0, costmap, [&](const Pose & at, const VOmega & command) {
+        closest = std::min(closest, obstacle_distance(obstacle, at));
+        widest = std::abs(at.y) > std::abs(widest) ? at.y : widest;
+        stops += moving && command.v == 0.0;
+        moving = command.v > 0.0;
+        detoured = detoured || !controller.detour().empty();
+      }));
+    EXPECT_LT(distance(pose, route.back()), 0.11);
+    EXPECT_TRUE(detoured);
+    // The robot passes outside the graded cost, on the side that takes the smaller offset.
+    EXPECT_GT(closest, lethal_distance + graded_distance - 0.03);
+    EXPECT_LT(std::abs(widest), lethal_distance + graded_distance + std::abs(across) + 0.08);
+    if (across != 0.0) {
+      EXPECT_LT(widest * across, 0.0);
+    }
+    EXPECT_EQ(stops, 0);
+    // The route is followed as recorded again behind the obstacle.
+    EXPECT_TRUE(controller.detour().empty());
+  }
+}
+
+TEST(UnicycleMppi, RepairsTheSearchForADetourInsteadOfStartingItAnew)
+{
+  struct Work
+  {
+    std::size_t first{};  // Nodes the first search of the detour worked out.
+    std::vector<std::size_t> later;  // The same for every solve after it with a search.
+    double mean() const
+    {
+      double sum = 0.0;
+      for (const auto count : later) {
+        sum += static_cast<double>(count);
+      }
+      return sum / static_cast<double>(later.size());
+    }
+  };
+  const auto pass = [](double scatter) {
+      MppiCore controller(Settings{});
+      controller.set_route(straight_route(5.0));
+      EXPECT_EQ(controller.detour_expansions(), 0u);
+      Work work;
+      Pose pose;
+      VOmega command;
+      bool searched = false;
+      for (int tick = 0; tick < 1600; ++tick) {
+        const auto result = controller.solve(
+          pose, command, obstacle_costmap({{2.0, scatter * (tick % 3 - 1)}}));
+        EXPECT_TRUE(result);
+        if (!result || result->goal_reached) {
+          break;
+        }
+        if (!searched) {
+          searched = true;
+          work.first = controller.detour_expansions();
+        } else if (!controller.detour().empty()) {
+          work.later.push_back(controller.detour_expansions());
+        }
+        command = result->command;
+        pose = advance(pose, command, control_interval);
+      }
+      EXPECT_GT(pose.x, 4.8);
+      // Behind the obstacle the route is followed as recorded, and nothing is searched.
+      EXPECT_TRUE(controller.detour().empty());
+      EXPECT_EQ(controller.detour_expansions(), 0u);
+      return work;
+    };
+
+  // While the obstacle stays where it is, most solves find the costs they need in place.
+  const auto still = pass(0.0);
+  EXPECT_GT(still.first, 300u);
+  ASSERT_GT(still.later.size(), 200u);
+  EXPECT_GT(
+    std::count(still.later.begin(), still.later.end(), 0u),
+    static_cast<long>(still.later.size() * 8 / 10));
+  EXPECT_LT(still.mean(), 0.05 * static_cast<double>(still.first));
+  // An obstacle that is seen a few centimetres to either side in turn changes the costs
+  // around it in every solve. Repairing them is still far less work than a new search.
+  const auto scattered = pass(0.04);
+  EXPECT_GT(scattered.first, 300u);
+  ASSERT_GT(scattered.later.size(), 200u);
+  EXPECT_LT(scattered.mean(), 0.3 * static_cast<double>(scattered.first));
+}
+
+TEST(UnicycleMppi, KeepsTheSideOfADetourWhileTheObstacleMoves)
+{
+  MppiCore controller(Settings{});
+  controller.set_route(straight_route(5.0));
+  Pose pose;
+  VOmega command;
+  int side = 0, changes = 0;
+  for (int tick = 0; tick < 1600; ++tick) {
+    // The obstacle is seen a few centimetres to either side of the route in turn.
+    const double across = 0.04 * (tick % 3 - 1);
+    const auto result = controller.solve(pose, command, obstacle_costmap({{2.0, across}}));
+    ASSERT_TRUE(result);
+    if (result->goal_reached) {
+      break;
+    }
+    double widest = 0.0;
+    for (const auto & point : controller.detour()) {
+      widest = std::abs(point.y) > std::abs(widest) ? point.y : widest;
+    }
+    const int now = widest > 0.0 ? 1 : widest < 0.0 ? -1 : 0;
+    changes += side != 0 && now != 0 && now != side;
+    side = now != 0 ? now : side;
+    command = result->command;
+    pose = advance(pose, command, control_interval);
+  }
+  EXPECT_NE(side, 0);
+  EXPECT_EQ(changes, 0);
+  EXPECT_GT(pose.x, 4.8);
+}
+
+TEST(UnicycleMppi, RejoinsTheRouteBeforeEnteringANoDetourZone)
+{
+  MppiCore controller(Settings{});
+  controller.set_route(straight_route(6.0), {{2.35, 3.0}, {2.9, 4.0}});
+  const auto costmap = obstacle_costmap({{0.95, 0.0}});
+  ASSERT_TRUE(controller.solve({}, {}, costmap));
+  const auto & detour = controller.detour();
+  ASSERT_GT(detour.size(), 2u);
+  EXPECT_NEAR(detour.back().x, 2.3, 1e-9);
+  EXPECT_EQ(detour.back().y, 0.0);
+  EXPECT_TRUE(std::all_of(detour.begin(), detour.end(),
+    [](const Pose & point) {return point.x < 2.35;}));
+}
+
 TEST(UnicycleMppi, SamplesWhenTheRouteIsBlockedAndResumesWhenItClears)
 {
   const Settings settings;
@@ -676,6 +817,143 @@ TEST(UnicycleMppi, SamplesWhenTheRouteIsBlockedAndResumesWhenItClears)
   const auto cleared = controller.solve(pose, {}, {});
   ASSERT_TRUE(cleared);
   EXPECT_GT(cleared->command.v, 0.0);
+}
+
+TEST(UnicycleMppi, UsesTheRecordedRouteForNoDetourConstraintsWhileFollowingADetour)
+{
+  const Settings settings;
+  MppiCore controller(settings);
+  controller.set_route(straight_route(4.0), {{2.35, 3.0}});
+  const auto obstacles = obstacle_costmap({{0.95, 0.0}});
+  // The reference costmap measures distance to the original route. A detour must supply
+  // its own distance cost, while the protected interval still uses the original route.
+  const Costmap costmap = [&](const Pose & pose) {
+      auto cost = obstacles(pose);
+      cost.distance = std::abs(pose.y);
+      return cost;
+    };
+  Pose pose;
+  bool detoured = false, entered = false;
+  EXPECT_TRUE(drive(controller, pose, 65.0, costmap, [&](const Pose & at, const VOmega &) {
+      detoured = detoured || !controller.detour().empty();
+      if (at.x >= 2.35 && at.x <= 3.0) {
+        entered = true;
+        EXPECT_LE(std::abs(at.y), settings.xy_goal_tolerance);
+        EXPECT_TRUE(controller.detour().empty());
+      }
+      const auto & samples = controller.sampled_states();
+      const auto & costs = controller.sample_costs();
+      for (std::size_t sample = 0; sample < costs.size(); ++sample) {
+        if (!std::isfinite(costs[sample])) {
+          continue;
+        }
+        for (int step = 0; step < settings.prediction_steps; ++step) {
+          const auto & predicted = samples[sample * settings.prediction_steps + step];
+          if (predicted.x >= 2.35 && predicted.x <= 3.0) {
+            EXPECT_LE(std::abs(predicted.y), settings.xy_goal_tolerance);
+          }
+        }
+      }
+    }));
+  EXPECT_TRUE(detoured);
+  EXPECT_TRUE(entered);
+}
+
+TEST(UnicycleMppi, WaitsForAQueueAndDetoursAgainAfterTheProtectedInterval)
+{
+  const Settings settings;
+  MppiCore controller(settings);
+  controller.set_route(straight_route(5.0), {{0.9, 2.7}});
+  Pose pose;
+  EXPECT_FALSE(drive(controller, pose, 20.0, obstacle_costmap({{2.0, 0.0}}),
+      [&](const Pose & at, const VOmega &) {
+        EXPECT_TRUE(controller.detour().empty());
+        EXPECT_LE(std::abs(at.y), settings.xy_goal_tolerance);
+        EXPECT_EQ(controller.optimal_trajectory().size(), settings.prediction_steps + 1u);
+      }));
+  EXPECT_GT(pose.x, 0.9);
+  EXPECT_LT(pose.x, 2.0 - lethal_distance);
+  bool detoured = false;
+  EXPECT_TRUE(drive(controller, pose, 60.0, obstacle_costmap({{4.0, 0.0}}),
+      [&](const Pose & at, const VOmega &) {
+        detoured = detoured || !controller.detour().empty();
+        if (at.x <= 2.7) {
+          EXPECT_TRUE(controller.detour().empty());
+          EXPECT_LE(std::abs(at.y), settings.xy_goal_tolerance);
+        }
+      }));
+  EXPECT_TRUE(detoured);
+}
+
+TEST(UnicycleMppi, ClearsDetoursForANewRouteAndCanDisableTheirSearch)
+{
+  const auto route = straight_route(5.0);
+  const auto costmap = obstacle_costmap({{2.0, 0.0}});
+  MppiCore controller(Settings{});
+  controller.set_route(route);
+  ASSERT_TRUE(controller.solve({}, {}, costmap));
+  ASSERT_FALSE(controller.detour().empty());
+  controller.set_route(route, {{0.0, 5.0}});
+  EXPECT_TRUE(controller.detour().empty());
+  EXPECT_EQ(controller.detour_expansions(), 0u);
+  ASSERT_TRUE(controller.solve({}, {}, costmap));
+  EXPECT_TRUE(controller.detour().empty());
+
+  for (const bool zero_range : {false, true}) {
+    Settings settings;
+    if (zero_range) {
+      settings.detour_range = 0.0;
+    } else {
+      settings.detour_max_offset = 0.0;
+    }
+    MppiCore direct(settings);
+    direct.set_route(route);
+    ASSERT_TRUE(direct.solve({}, {}, costmap));
+    EXPECT_TRUE(direct.detour().empty());
+    EXPECT_EQ(direct.detour_expansions(), 0u);
+    EXPECT_EQ(direct.optimal_trajectory().size(), settings.prediction_steps + 1u);
+  }
+}
+
+TEST(UnicycleMppi, FollowsADetourWithDelayedLocalizationAndWheelResponse)
+{
+  Settings settings;
+  settings.actuator_dead_time = SlowDrive::transport;
+  settings.actuator_time_constant = SlowDrive::lag;
+  settings.wheel_accel_limit = SlowDrive::host_accel;
+  MppiCore controller(settings);
+  controller.set_route(straight_route(4.0), {{2.8, 3.1}});
+  const std::vector<std::array<double, 2>> obstacle{{1.6, 0.0}};
+  const auto costmap = obstacle_costmap(obstacle);
+  SlowDrive robot({}, SlowDrive::host_accel, SlowDrive::host_accel);
+  bool reached = false, detoured = false, protected_interval = false;
+  double closest = std::numeric_limits<double>::infinity();
+  for (int tick = 0; tick < 1600; ++tick) {
+    const auto observed = robot.observed();
+    const double command_time = robot.time + SlowDrive::compute;
+    const auto result = controller.solve(
+      observed.pose, observed.velocity, costmap, Timing{observed.time, command_time});
+    ASSERT_TRUE(result);
+    if (result->goal_reached) {
+      reached = true;
+      break;
+    }
+    detoured = detoured || !controller.detour().empty();
+    controller.command_sent(result->command, command_time);
+    robot.send(result->command, command_time);
+    for (int step = 0; step < 50; ++step) {
+      robot.step(0.001);
+      closest = std::min(closest, obstacle_distance(obstacle, robot.pose));
+      if (robot.pose.x >= 2.8 && robot.pose.x <= 3.1) {
+        protected_interval = true;
+        EXPECT_LE(std::abs(robot.pose.y), settings.xy_goal_tolerance);
+      }
+    }
+  }
+  EXPECT_TRUE(reached);
+  EXPECT_TRUE(detoured);
+  EXPECT_TRUE(protected_interval);
+  EXPECT_GT(closest, lethal_distance);
 }
 
 TEST(UnicycleMppi, BringsAnOffRouteStartBackInsideANoDetourZone)

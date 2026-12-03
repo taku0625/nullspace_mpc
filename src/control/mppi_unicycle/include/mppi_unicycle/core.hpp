@@ -1,5 +1,7 @@
 #pragma once
 
+#include "mppi_unicycle/d_star_lite.hpp"
+
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -67,6 +69,8 @@ struct Settings
   double wheel_decel_limit{0.0};
   // Time in seconds for which the chassis keeps driving on its last command.
   double command_timeout{0.30};
+  double detour_range{2.5};  // m of the recorded route ahead examined for obstacles.
+  double detour_max_offset{1.0};  // m a detour may leave the route. Zero disables detours.
 };
 
 // Times of one solve in seconds on the clock of command_sent().
@@ -142,6 +146,8 @@ public:
   const std::vector<Pose> & sampled_states() const;
   const std::vector<double> & sample_costs() const;
   double calculation_time_ms() const;
+  const std::vector<Pose> & detour() const;
+  std::size_t detour_expansions() const;
 
 private:
   struct Segment
@@ -156,12 +162,21 @@ private:
     Pose target;  // Route position one horizon ahead. It takes the role of the goal state.
     double lookahead;  // Distance along the route to the point that gives the reference direction.
     std::vector<Segment> window;  // Route segments within reach of the rollouts, in path order.
+    bool detoured{};
+    // No-detour constraints always refer to the recorded route, even while following a detour.
+    std::vector<Segment> recorded_window;
   };
 
   struct RouteMatch
   {
     std::size_t segment;
     double along, arc, distance;
+  };
+
+  struct DetourNode
+  {
+    long sample;
+    int offset;
   };
 
   // Tangential speeds of the left and right wheel in m/s.
@@ -187,13 +202,20 @@ private:
   };
 
   Pose pose_at(double arc) const;
+  void plan_detour(const Pose & pose, double progress, const Costmap & costmap, bool within_margin);
+  void follow_detour(std::vector<DetourNode> nodes);
+  void clear_detour();
+  Pose detour_pose(long sample, int offset) const;
+  bool detoured(double from, double to) const;
+  double detour_position(const Pose & pose) const;
+  Pose followed_pose(double length) const;
   void update_margin(const MapCost & here);
   double margin_limit() const;  // Deepest that a way may pass through a margin. Zero: not at all.
   double project(const Pose & pose, double progress) const;
   void update_progress(const Pose & pose);
   VOmega limit(VOmega input, bool rotate_only) const;
-  Tracking track(bool rotate_only, double progress) const;
-  RouteMatch match(const Pose & pose, const Tracking & tracking) const;
+  Tracking track(bool rotate_only, const Pose & pose, double progress) const;
+  RouteMatch match(const Pose & pose, const std::vector<Segment> & window) const;
   bool leaves_no_detour_zone(const RouteMatch & previous, const RouteMatch & next) const;
   void sample_noise();
   VOmega explore(int sample, int count, int step, VOmega noise) const;
@@ -218,6 +240,12 @@ private:
   std::vector<double> arc_;
   std::vector<RouteInterval> no_detour_zones_;  // Sorted and merged.
   double progress_{};
+  std::vector<DetourNode> detour_nodes_;
+  std::vector<Pose> detour_;
+  std::vector<double> detour_length_;
+  DStarLite detour_search_;
+  long lattice_first_{};
+  std::size_t detour_expansions_{};
   double wheel_min_speed_{};
   // Least depth in the margin of an obstacle that the robot has had since it came to stand in
   // one, and zero once it has left every margin.

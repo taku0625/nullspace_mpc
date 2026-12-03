@@ -82,7 +82,27 @@ controller does not look for obstacles.
 | 101 to 127 | Within the margin that is kept around an obstacle. 101 lies at its edge and 127 next to the obstacle |
 | 99, 100, unknown, any other value, outside the grid | Lethal: the body would touch an obstacle from here, or nothing is known |
 
-Each rollout uses the recorded route as its reference and checks its predicted footprint.
+Each rollout follows the recorded route or a D* Lite detour and checks its predicted footprint.
+
+### D* Lite detours
+
+Before sampling, the controller examines `detour_range` (2.5 m) ahead along the recorded
+route. Where an obstacle adds cost, D* Lite searches a lattice with columns every 0.10 m
+along the route and offsets every 0.05 m, up to `detour_max_offset` (1.0 m) on either side.
+Set either parameter to zero to disable the search. MPPI keeps sampling every control cycle,
+including when the search cannot find a way past an obstacle.
+
+The lattice persists across solves. Changes in obstacle costs repair the affected part of
+the search, and a cost for leaving the previous detour keeps the chosen side stable.
+Lethal cells and obstacle margins cannot be entered. Within a margin, the controller keeps
+its previous reference while MPPI evaluates ways out under the clearance rules below.
+
+MPPI uses the detour for its heading, distance and terminal costs. Route progress and
+no-detour constraints continue to use the recorded route. Before a no-detour interval the
+search must rejoin the recorded line, and no detour is generated within the interval,
+including its endpoints. The search can resume after the interval.
+
+### Footprint and clearance
 
 - **Body.** `collision_offsets` lists distances along the body axis from the base frame. The
   costmap is looked up at each of these points of a predicted pose, and the largest cost
@@ -125,7 +145,8 @@ A `FollowPath` goal can carry `no_detour_zones` with `start_m` and `end_m` measu
 that goal's path. Both endpoints are included. These goals require a collision costmap.
 Rollouts crossing a zone stay within `xy_goal_tolerance` of the recorded route. If the
 robot begins outside that range, it can turn in place or move closer to the route. The
-controller keeps evaluating rollouts as obstacles enter or leave the zone.
+controller keeps evaluating rollouts as obstacles enter or leave the zone. D* Lite does
+not generate detours within a zone, and a preceding detour rejoins the route before it.
 
 ## Actuator response
 
@@ -169,7 +190,7 @@ While a route is followed, the node publishes in the `map` frame:
 | Topic | Type | Content |
 | --- | --- | --- |
 | `/mpc/predicted_pose` | `geometry_msgs/msg/PoseStamped` | Pose the rollouts start from, stamped with the time the command reaches the wheels |
-| `/mpc/optimal_traj` | `visualization_msgs/msg/MarkerArray` | Predicted poses of the optimal inputs as red arrows |
+| `/mpc/optimal_traj` | `visualization_msgs/msg/MarkerArray` | Predicted poses of the optimal inputs as red arrows, and the D* Lite detour as a yellow line |
 | `/mpc/sampled_traj` | `visualization_msgs/msg/MarkerArray` | Every sampled trajectory: blue for the samples that count, red for the ones rejected by a rollout constraint |
 | `/mpc/calc_time` | `std_msgs/msg/Float32` | Duration of the last solve in milliseconds |
 

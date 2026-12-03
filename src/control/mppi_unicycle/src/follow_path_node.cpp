@@ -182,8 +182,9 @@ public:
           }
         });
       RCLCPP_INFO(
-        get_logger(), "Collision costmap %s looked up at %zu points on the body axis",
-        costmap_topic.c_str(), collision_offsets_.size());
+        get_logger(), "Collision costmap %s looked up at %zu points on the body axis, D* Lite "
+        "detours up to %.2f m beside the route examined %.2f m ahead", costmap_topic.c_str(),
+        collision_offsets_.size(), settings_.detour_max_offset, settings_.detour_range);
     }
     const auto stop_topic = declare_parameter<std::string>("detection_stop_topic", "");
     if (!stop_topic.empty()) {
@@ -371,7 +372,7 @@ private:
     const rclcpp::Time stamp = now();
     if (optimal_trajectory_->get_subscription_count() > 0) {
       MarkerArray arrows;
-      arrows.markers.reserve(optimal.size());
+      arrows.markers.reserve(optimal.size() + 1);
       for (const auto & pose : optimal) {
         auto arrow = prediction_marker(
           stamp, "optimal_trajectory", static_cast<int>(arrows.markers.size()), 0.3);
@@ -385,6 +386,19 @@ private:
         arrow.color.r = 1.0f;
         arrow.color.a = 1.0f;
         arrows.markers.push_back(arrow);
+      }
+      const auto & detour = core_.detour();
+      if (detour.size() > 1) {
+        auto line = prediction_marker(stamp, "detour", 0, 0.3);
+        line.type = Marker::LINE_STRIP;
+        line.scale.x = 0.02;
+        line.color.r = 1.0f;
+        line.color.g = 0.8f;
+        line.color.a = 0.9f;
+        for (const auto & pose : detour) {
+          line.points.push_back(marker_point(pose, 0.015));
+        }
+        arrows.markers.push_back(line);
       }
       optimal_trajectory_->publish(arrows);
     }
