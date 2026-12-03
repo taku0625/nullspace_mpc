@@ -19,6 +19,7 @@ find_package(tf2_ros REQUIRED)
 find_package(visualization_msgs REQUIRED)
 
 rosidl_generate_interfaces(${PROJECT_NAME}
+  "msg/RouteInterval.msg"
   "action/FollowPath.action"
   DEPENDENCIES nav_msgs
 )

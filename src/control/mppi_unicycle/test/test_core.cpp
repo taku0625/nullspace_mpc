@@ -1025,6 +1025,50 @@ TEST(UnicycleMppi, StopsInFrontOfABlockedRouteAndFollowsItAsRecordedWithoutDetou
   EXPECT_LT(std::abs(pose.y), 0.2);
 }
 
+TEST(UnicycleMppi, WaitsForAQueueAndCanDetourAgainAfterIt)
+{
+  MppiCore controller(Settings{});
+  const auto route = straight_route(5.0);
+  controller.set_route(route, {{0.9, 2.7}});
+  const auto queued = obstacle_costmap({{2.0, 0.0}});
+  Pose pose;
+  EXPECT_FALSE(drive(controller, pose, 20.0, queued, [&](const Pose & at, const VOmega &) {
+      EXPECT_TRUE(controller.detour().empty());
+      EXPECT_LT(std::abs(at.y), 0.08);
+    }));
+  EXPECT_GT(pose.x, 0.9);
+  EXPECT_LT(pose.x, 2.0 - lethal_distance);
+  EXPECT_FALSE(controller.solve(pose, {}, queued));
+  EXPECT_TRUE(controller.waiting_for_clear_route());
+  EXPECT_TRUE(controller.detour().empty());
+
+  const auto past_the_queue = obstacle_costmap({{4.0, 0.0}});
+  bool detoured = false;
+  EXPECT_TRUE(drive(controller, pose, 60.0, past_the_queue, [&](const Pose & at, const VOmega &) {
+      detoured = detoured || !controller.detour().empty();
+      if (at.x < 2.7) {
+        EXPECT_TRUE(controller.detour().empty());
+      }
+    }));
+  EXPECT_TRUE(detoured);
+  EXPECT_FALSE(controller.waiting_for_clear_route());
+  EXPECT_LT(distance(pose, route.back()), 0.11);
+}
+
+TEST(UnicycleMppi, RejoinsTheRouteBeforeEnteringANoDetourZone)
+{
+  MppiCore controller(Settings{});
+  controller.set_route(straight_route(6.0), {{2.35, 3.0}, {2.9, 4.0}});
+  const auto costmap = obstacle_costmap({{0.95, 0.0}});
+  ASSERT_TRUE(controller.solve({}, {}, costmap));
+  const auto & detour = controller.detour();
+  ASSERT_GT(detour.size(), 2u);
+  EXPECT_NEAR(detour.back().x, 2.3, 1e-9);
+  EXPECT_EQ(detour.back().y, 0.0);
+  EXPECT_TRUE(std::all_of(detour.begin(), detour.end(),
+    [](const Pose & point) {return point.x < 2.35;}));
+}
+
 TEST(UnicycleMppi, DrivesAwayFromAnObstacleWithinTheMarginBehindIt)
 {
   // Somebody stands right behind the robot when the route starts.

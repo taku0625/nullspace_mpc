@@ -109,6 +109,11 @@ struct Solution
   bool goal_reached{};
 };
 
+struct RouteInterval
+{
+  double start, end;  // Meters along the route, including both endpoints.
+};
+
 double wrap(double angle);
 double distance(const Pose & a, const Pose & b);
 Pose advance(const Pose & pose, const VOmega & input, double dt);
@@ -123,7 +128,7 @@ public:
   explicit MppiCore(Settings settings);
 
   bool set_wheel_speed_limits(double minimum, double maximum);
-  void set_route(std::vector<Pose> route);
+  void set_route(std::vector<Pose> route, std::vector<RouteInterval> no_detour_zones = {});
   // Records a command sent to the chassis, zero commands included. Times must not decrease.
   void command_sent(const VOmega & command, double time);
   // Plans from the pose as if the wheels followed a command at once.
@@ -150,6 +155,7 @@ public:
   // beside the robot to where it is back on the route. Empty while the route is followed as
   // recorded.
   const std::vector<Pose> & detour() const;
+  bool waiting_for_clear_route() const;
   // Nodes whose cost the search for that way worked out in the latest solve(). The first
   // search of a detour looks at many, and the ones after it repair what has changed.
   std::size_t detour_expansions() const;
@@ -203,6 +209,7 @@ private:
   };
 
   Pose pose_at(double arc) const;
+  bool protected_route_blocked(const Costmap & costmap, const MapCost & here) const;
   void plan_detour(const Pose & pose, const Costmap & costmap, bool within_margin);
   void follow_detour(std::vector<DetourNode> nodes);
   void clear_detour();
@@ -239,7 +246,9 @@ private:
   std::uint64_t noise_draws_{};
   std::vector<Pose> route_;
   std::vector<double> arc_;
+  std::vector<RouteInterval> no_detour_zones_;  // Sorted and merged.
   double progress_{};
+  bool waiting_for_clear_route_{};
   // The way around obstacles: its nodes from the one beside the robot on, their poses, and
   // the length of the way up to each of them. Empty while the route is followed as recorded.
   std::vector<DetourNode> detour_nodes_;

@@ -1,4 +1,6 @@
 nav_msgs/Path path
+# The controller follows the recorded path through these intervals and waits for obstacles.
+RouteInterval[] no_detour_zones
 ---
 string message
 ---

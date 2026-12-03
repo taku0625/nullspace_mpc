@@ -104,14 +104,33 @@ public:
       this, "follow_path",
       [this](const rclcpp_action::GoalUUID &, const std::shared_ptr<const FollowPath::Goal> goal) {
         const auto & header = goal->path.header;
-        if (goal_ || pending_route_ || header.frame_id != "map" || header.stamp.sec < 0 ||
+        if (goal_ || pending_end_ || header.frame_id != "map" || header.stamp.sec < 0 ||
           header.stamp.nanosec >= 1000000000U)
         {
           return rclcpp_action::GoalResponse::REJECT;
         }
-        pending_route_ = path_poses(goal->path);
-        return pending_route_ ? rclcpp_action::GoalResponse::ACCEPT_AND_EXECUTE :
-          rclcpp_action::GoalResponse::REJECT;
+        auto route = path_poses(goal->path);
+        if (!route) {
+          return rclcpp_action::GoalResponse::REJECT;
+        }
+        std::vector<RouteInterval> zones;
+        zones.reserve(goal->no_detour_zones.size());
+        for (const auto & zone : goal->no_detour_zones) {
+          zones.push_back({zone.start_m, zone.end_m});
+        }
+        if (!zones.empty() && !collision_sub_) {
+          RCLCPP_WARN(get_logger(), "No-detour zones require collision_costmap_topic");
+          return rclcpp_action::GoalResponse::REJECT;
+        }
+        const auto end = route->back();
+        try {
+          core_.set_route(std::move(*route), std::move(zones));
+        } catch (const std::invalid_argument & error) {
+          RCLCPP_WARN(get_logger(), "Rejected the route: %s", error.what());
+          return rclcpp_action::GoalResponse::REJECT;
+        }
+        pending_end_ = end;
+        return rclcpp_action::GoalResponse::ACCEPT_AND_EXECUTE;
       },
       [this](const std::shared_ptr<Goal> goal) {
         return goal == goal_ ? rclcpp_action::CancelResponse::ACCEPT :
@@ -120,9 +139,8 @@ public:
       [this](const std::shared_ptr<Goal> goal) {
         goal_ = goal;
         route_stamp_ = rclcpp::Time(goal->get_goal()->path.header.stamp).nanoseconds();
-        end_ = pending_route_->back();
-        core_.set_route(std::move(*pending_route_));
-        pending_route_.reset();
+        end_ = *pending_end_;
+        pending_end_.reset();
         localization_.reset();
         progress_pose_.reset();
         started_ = Clock::now();
@@ -546,7 +564,9 @@ private:
     std::string obstruction;
     if (blocked) {
       const MapCost here = evaluate_cost(pose);
-      obstruction = std::isfinite(here.collision) ?
+      obstruction = core_.waiting_for_clear_route() ?
+        "the recorded route is obstructed in a no-detour zone" :
+        std::isfinite(here.collision) ?
         "every sampled trajectory runs into an obstacle" :
         here.margin > 0.0 ?
         "the robot stands within the margin of an obstacle, and every sampled trajectory "
@@ -603,7 +623,7 @@ private:
   tf2_ros::Buffer tf_;
   tf2_ros::TransformListener listener_;
   std::shared_ptr<Goal> goal_;
-  std::optional<std::vector<Pose>> pending_route_;
+  std::optional<Pose> pending_end_;
   grid_map::Time route_stamp_{};
   Pose end_;
   std::optional<Localization> localization_;

@@ -195,6 +195,14 @@ node warns when it is smaller. It also warns when `reference_speed` leaves less 
 0.3 rad/s between the wheel speed limit and the wheel speed floor: the robot then has to slow
 down for every turn and steers late around obstacles.
 
+### No-detour zones
+
+A `FollowPath` goal can carry `no_detour_zones` with `start_m` and `end_m` measured along
+that goal's path. Both endpoints are included. These goals require a collision costmap.
+D* Lite returns to the recorded path before entering a zone. While approaching or following a
+zone, MPPI checks the recorded line within its forward horizon and waits if the robot's
+footprint cannot pass. The action stays active and driving resumes as soon as the line clears.
+
 ## Actuator response
 
 By default the rollouts start at the latest pose and move the robot at the input speeds. A

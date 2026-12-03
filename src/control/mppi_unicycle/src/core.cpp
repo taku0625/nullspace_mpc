@@ -25,6 +25,7 @@ constexpr double pose_step = 0.02;
 // sample of the route, and in a column a node for each offset to the side.
 constexpr double detour_spacing = 0.10;  // m between the samples along the route
 constexpr double detour_step = 0.05;  // m between the offsets a sample can take
+constexpr double no_detour_check_step = 0.025;  // m along the recorded line to check for blockage
 // A way leads on to the next sample at the same offset or one step aside, which gives ramps
 // of 1 in 2. A step sideways at a sample counts as this many times its length. The robot
 // turns in place for it, so it is taken only where the ramps are blocked or cost far more.
@@ -342,23 +343,49 @@ bool MppiCore::set_wheel_speed_limits(double minimum, double maximum)
   return true;
 }
 
-void MppiCore::set_route(std::vector<Pose> route)
+void MppiCore::set_route(std::vector<Pose> route, std::vector<RouteInterval> no_detour_zones)
 {
   if (!std::all_of(route.begin(), route.end(), finite)) {
     throw std::invalid_argument("The route contains a non-finite pose");
   }
-  route_.clear();
-  arc_.clear();
+  std::vector<Pose> points;
+  std::vector<double> arcs;
+  points.reserve(route.size());
+  arcs.reserve(route.size());
   for (const auto & point : route) {
-    const double span = route_.empty() ? 0.0 : distance(route_.back(), point);
-    if (!route_.empty() && span < 1e-6) {
-      route_.back() = point;  // Keep the requested final yaw for a rotation in place.
+    const double span = points.empty() ? 0.0 : distance(points.back(), point);
+    if (!points.empty() && span < 1e-6) {
+      points.back() = point;  // Keep the requested final yaw for a rotation in place.
       continue;
     }
-    arc_.push_back(arc_.empty() ? 0.0 : arc_.back() + span);
-    route_.push_back(point);
+    arcs.push_back(arcs.empty() ? 0.0 : arcs.back() + span);
+    points.push_back(point);
   }
+  const double length = arcs.empty() ? 0.0 : arcs.back();
+  for (auto & zone : no_detour_zones) {
+    if (!std::isfinite(zone.start) || !std::isfinite(zone.end) ||
+      zone.start < 0.0 || zone.start > zone.end || zone.end > length + 1e-6)
+    {
+      throw std::invalid_argument("No-detour zones must lie along the path of the goal");
+    }
+    zone.start = std::min(zone.start, length);
+    zone.end = std::min(zone.end, length);
+  }
+  std::sort(
+    no_detour_zones.begin(), no_detour_zones.end(),
+    [](const auto & a, const auto & b) {return a.start < b.start;});
+  no_detour_zones_.clear();
+  for (const auto & zone : no_detour_zones) {
+    if (!no_detour_zones_.empty() && zone.start <= no_detour_zones_.back().end) {
+      no_detour_zones_.back().end = std::max(no_detour_zones_.back().end, zone.end);
+    } else {
+      no_detour_zones_.push_back(zone);
+    }
+  }
+  route_ = std::move(points);
+  arc_ = std::move(arcs);
   progress_ = 0.0;
+  waiting_for_clear_route_ = false;
   margin_floor_ = 0.0;
   margin_free_solves_ = 0;
   clear_detour();
@@ -584,10 +611,53 @@ double MppiCore::margin_limit() const
   return margin_floor_ > 0.0 ? margin_floor_ + margin_tolerance : 0.0;
 }
 
+bool MppiCore::protected_route_blocked(const Costmap & costmap, const MapCost & here) const
+{
+  if (!costmap || no_detour_zones_.empty()) {
+    return false;
+  }
+  const double horizon = settings_.prediction_steps * settings_.prediction_step;
+  const double reach = std::max(
+    2.0 * settings_.xy_goal_tolerance, settings_.max_linear_speed * horizon);
+  const double end = std::min(arc_.back(), progress_ + reach);
+  const auto next = std::lower_bound(
+    no_detour_zones_.begin(), no_detour_zones_.end(), progress_,
+    [](const RouteInterval & zone, double arc) {return zone.end < arc;});
+  for (auto zone = next; zone != no_detour_zones_.end() && zone->start <= end; ++zone) {
+    // Check the footprint on the recorded line, so MPPI cannot steer around a blockage
+    // on its own. Allow travel out of a margin under the same rules as the rollouts.
+    Clearance clearance(margin_limit(), here.margin);
+    const double last = std::min(zone->end, end);
+    const double first = std::max(progress_, zone->start);
+    for (double arc = first; ; arc = std::min(last, arc + no_detour_check_step)) {
+      if (!std::isfinite(clearance.cost(costmap(pose_at(arc))))) {
+        return true;
+      }
+      if (arc == last) {
+        break;
+      }
+    }
+  }
+  return false;
+}
+
 void MppiCore::plan_detour(const Pose & pose, const Costmap & costmap, bool within_margin)
 {
   detour_expansions_ = 0;
   if (!costmap || settings_.detour_range <= 0.0 || settings_.detour_max_offset <= 0.0) {
+    clear_detour();
+    return;
+  }
+  // A detour before a protected interval must rejoin the route by the interval's start.
+  // Keep the detour off until its first lattice column is past the protected interval.
+  const long first = static_cast<long>(progress_ / detour_spacing);
+  const auto zone = std::lower_bound(
+    no_detour_zones_.begin(), no_detour_zones_.end(), first * detour_spacing,
+    [](const RouteInterval & interval, double arc) {return interval.end < arc;});
+  const bool limited = zone != no_detour_zones_.end();
+  const long boundary = limited ? static_cast<long>(zone->start / detour_spacing) :
+    static_cast<long>(std::ceil(arc_.back() / detour_spacing));
+  if (limited && first >= boundary) {
     clear_detour();
     return;
   }
@@ -598,9 +668,8 @@ void MppiCore::plan_detour(const Pose & pose, const Costmap & costmap, bool with
   }
   // The route ahead of the robot is sampled every detour_spacing, and each sample can move
   // sideways in steps of detour_step.
-  const long first = static_cast<long>(progress_ / detour_spacing);
-  const long last = static_cast<long>(
-    std::ceil(std::min(progress_ + settings_.detour_range, arc_.back()) / detour_spacing));
+  const long last = std::min(boundary, static_cast<long>(
+      std::ceil(std::min(progress_ + settings_.detour_range, arc_.back()) / detour_spacing)));
   const auto count = static_cast<std::size_t>(last - first + 1);
   const int widest = static_cast<int>(settings_.detour_max_offset / detour_step + 1e-9);
   const int width = 2 * widest + 1;
@@ -638,17 +707,16 @@ void MppiCore::plan_detour(const Pose & pose, const Costmap & costmap, bool with
   }
 
   // The search goes on from the solve before on the same lattice. A new lattice is laid for
-  // the first search, and when the examined range reaches the end of the one before. The
-  // route ends where it was recorded, so at its last sample a way arrives only on the route.
-  const long route_last = static_cast<long>(std::ceil(arc_.back() / detour_spacing));
+  // the first search, and when the examined range reaches the end of the one before.
+  // The goal and the start of a protected interval must be reached on the recorded route.
   if (detour_search_.empty() || detour_search_.rows() != width || first < lattice_first_ ||
     last >= lattice_first_ + detour_search_.columns())
   {
     const long length = std::max(
       last - first, std::lround(detour_lattice_ranges * settings_.detour_range / detour_spacing));
-    const long end = std::min(route_last, first + length);
+    const long end = std::min(boundary, first + length);
     lattice_first_ = first;
-    detour_search_.reset(static_cast<int>(end - first + 1), width, end == route_last ? widest : -1);
+    detour_search_.reset(static_cast<int>(end - first + 1), width, end == boundary ? widest : -1);
   }
   const long lattice_last = lattice_first_ + detour_search_.columns() - 1;
 
@@ -713,8 +781,10 @@ void MppiCore::plan_detour(const Pose & pose, const Costmap & costmap, bool with
       break;
     }
   }
-  if (!beside_route || nodes.size() < 2) {
-    nodes.clear();  // The way is the route.
+  if (!beside_route || nodes.size() < 2 ||
+    (limited && last == boundary && (nodes.back().sample != boundary || nodes.back().offset != 0)))
+  {
+    nodes.clear();
   }
   follow_detour(std::move(nodes));
 }
@@ -992,6 +1062,7 @@ std::optional<Solution> MppiCore::optimize(
 {
   const auto started = std::chrono::steady_clock::now();
   optimal_.clear();
+  waiting_for_clear_route_ = false;
   if (route_.empty() || !finite(pose) || !std::isfinite(measured.v) ||
     !std::isfinite(measured.omega))
   {
@@ -1007,6 +1078,11 @@ std::optional<Solution> MppiCore::optimize(
   if (rotate_only && std::abs(wrap(goal.yaw - pose.yaw)) <= settings_.yaw_goal_tolerance) {
     reset();
     return Solution{{}, true};
+  }
+  if (protected_route_blocked(costmap, here)) {
+    waiting_for_clear_route_ = true;
+    reset();
+    return std::nullopt;
   }
   if (wheel_min_speed_ > 0.0) {
     const auto lookahead = pose_ahead(pose, progress_, 2.0 * settings_.xy_goal_tolerance);
@@ -1187,6 +1263,11 @@ const std::vector<double> & MppiCore::sample_costs() const
 const std::vector<Pose> & MppiCore::detour() const
 {
   return detour_;
+}
+
+bool MppiCore::waiting_for_clear_route() const
+{
+  return waiting_for_clear_route_;
 }
 
 std::size_t MppiCore::detour_expansions() const
