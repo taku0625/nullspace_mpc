@@ -1,7 +1,5 @@
 #pragma once
 
-#include "mppi_unicycle/d_star_lite.hpp"
-
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -69,14 +67,6 @@ struct Settings
   double wheel_decel_limit{0.0};
   // Time in seconds for which the chassis keeps driving on its last command.
   double command_timeout{0.30};
-  // Detours around obstacles. With a costmap, the route up to detour_range ahead of the robot
-  // is examined. Where it passes through collision cost, D* Lite searches a way around it on
-  // a lattice of positions up to detour_max_offset beside the route, and the robot follows
-  // that way instead: outside the cost where there is room, through the least cost in a
-  // narrow gap, and on the side taken before while both stay open. Zero in either value
-  // follows the route as recorded.
-  double detour_range{2.5};  // m
-  double detour_max_offset{1.0};  // m
 };
 
 // Times of one solve in seconds on the clock of command_sent().
@@ -136,7 +126,7 @@ public:
     const Pose & pose, const VOmega & measured, const Costmap & costmap);
   // Plans from the state predicted for the time the command starts to act on the wheels. The
   // recorded commands are replayed through the actuator response from the pose time until then.
-  // The route progress, the goal and the maneuvers still follow the measured pose.
+  // Route progress and goal completion still follow the measured pose.
   std::optional<Solution> solve(
     const Pose & pose, const VOmega & measured, const Costmap & costmap, const Timing & timing);
 
@@ -151,39 +141,27 @@ public:
   // A sample that reaches a lethal cell has an infinite cost.
   const std::vector<Pose> & sampled_states() const;
   const std::vector<double> & sample_costs() const;
-  // The way around obstacles that the latest solve() followed instead of the route: from
-  // beside the robot to where it is back on the route. Empty while the route is followed as
-  // recorded.
-  const std::vector<Pose> & detour() const;
-  bool waiting_for_clear_route() const;
-  // Nodes whose cost the search for that way worked out in the latest solve(). The first
-  // search of a detour looks at many, and the ones after it repair what has changed.
-  std::size_t detour_expansions() const;
   double calculation_time_ms() const;
 
 private:
   struct Segment
   {
-    double x, y, dx, dy, length;
+    double x, y, dx, dy, length, arc;
   };
 
   // The route as the cost function sees it during one solve.
   struct Tracking
   {
-    bool rotate_only;
     bool goal_in_reach;
     Pose target;  // Route position one horizon ahead. It takes the role of the goal state.
     double lookahead;  // Distance along the route to the point that gives the reference direction.
     std::vector<Segment> window;  // Route segments within reach of the rollouts, in path order.
-    bool detoured;  // The window follows a way around obstacles instead of the recorded route.
   };
 
-  // A node of the lattice that a detour is searched on: a sample of the route and a number of
-  // steps beside it, to the left positive.
-  struct DetourNode
+  struct RouteMatch
   {
-    long sample;
-    int offset;
+    std::size_t segment;
+    double along, arc, distance;
   };
 
   // Tangential speeds of the left and right wheel in m/s.
@@ -199,7 +177,7 @@ private:
     Pose pose;
     Wheels wheels;
     bool wheels_modelled{};  // The rollouts move the wheels through the actuator response.
-    double margin{};  // Depth of the pose within the margin of an obstacle.
+    MapCost cost;
   };
 
   struct SentCommand
@@ -209,33 +187,25 @@ private:
   };
 
   Pose pose_at(double arc) const;
-  bool protected_route_blocked(const Costmap & costmap, const MapCost & here) const;
-  void plan_detour(const Pose & pose, const Costmap & costmap, bool within_margin);
-  void follow_detour(std::vector<DetourNode> nodes);
-  void clear_detour();
   void update_margin(const MapCost & here);
   double margin_limit() const;  // Deepest that a way may pass through a margin. Zero: not at all.
-  Pose detour_pose(long sample, int offset) const;
-  bool detoured(double from, double to) const;  // The detour leaves the route between the arcs.
-  double detour_position(const Pose & pose) const;  // Length of the detour up to the pose.
-  // The pose at a length along the detour and, behind its end, along the route.
-  Pose followed_pose(double length) const;
-  // The pose a distance ahead of a pose with the given route progress, on the way it follows.
-  Pose pose_ahead(const Pose & pose, double progress, double distance) const;
   double project(const Pose & pose, double progress) const;
   void update_progress(const Pose & pose);
   VOmega limit(VOmega input, bool rotate_only) const;
-  Tracking track(bool rotate_only, const Pose & pose, double progress) const;
+  Tracking track(bool rotate_only, double progress) const;
+  RouteMatch match(const Pose & pose, const Tracking & tracking) const;
+  bool leaves_no_detour_zone(const RouteMatch & previous, const RouteMatch & next) const;
   void sample_noise();
+  VOmega explore(int sample, int count, int step, VOmega noise) const;
   bool wheels_modelled() const;
   VOmega drive(Wheels & wheels, const VOmega & command, double dt) const;
   std::optional<Start> predict(const Pose & pose, const Timing & timing) const;
   // The cost of a step without its collision cost.
   double stage_cost(
     const Pose & state, double forward_speed, const VOmega & input, const VOmega & previous,
-    const Tracking & tracking, const MapCost & map) const;
+    const Tracking & tracking, const RouteMatch & nearest, const MapCost & map) const;
   double rollout(
-    const Start & start, const VOmega * controls, Pose * states, const Tracking & tracking,
+    const Start & start, VOmega * controls, Pose * states, const Tracking & tracking,
     const Costmap & costmap) const;
   VOmega smooth(const std::vector<VOmega> & controls);
   void reset();
@@ -248,23 +218,7 @@ private:
   std::vector<double> arc_;
   std::vector<RouteInterval> no_detour_zones_;  // Sorted and merged.
   double progress_{};
-  bool waiting_for_clear_route_{};
-  // The way around obstacles: its nodes from the one beside the robot on, their poses, and
-  // the length of the way up to each of them. Empty while the route is followed as recorded.
-  std::vector<DetourNode> detour_nodes_;
-  std::vector<Pose> detour_;
-  std::vector<double> detour_length_;
-  // The search for that way. Its lattice starts at this sample of the route, and it lives
-  // from the solve that finds cost on the route until the route is followed as recorded again.
-  DStarLite detour_search_;
-  long lattice_first_{};
-  std::size_t detour_expansions_{};
-  // With a wheel speed floor the robot drives forward or turns in place, and brakes in between.
-  enum class Maneuver {drive, brake, turn};
-
   double wheel_min_speed_{};
-  Maneuver maneuver_{Maneuver::drive};
-  double turn_direction_{};
   // Least depth in the margin of an obstacle that the robot has had since it came to stand in
   // one, and zero once it has left every margin.
   double margin_floor_{};

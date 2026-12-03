@@ -8,6 +8,7 @@
 #include <misachiya_drive/msg/drive_state.hpp>
 #include <nav_msgs/msg/occupancy_grid.hpp>
 #include <rclcpp_action/rclcpp_action.hpp>
+#include <std_msgs/msg/bool.hpp>
 #include <std_msgs/msg/float32.hpp>
 #include <tf2_ros/buffer.hpp>
 #include <tf2_ros/transform_listener.hpp>
@@ -176,15 +177,23 @@ public:
           if (grid_map::GridMapRosConverter::fromOccupancyGrid(grid, collision_layer, collision_)) {
             add_margin_depth(collision_);
             collision_received_ = Clock::now();
-            warn_about_a_small_costmap();
           } else {
             collision_received_.reset();
           }
         });
       RCLCPP_INFO(
-        get_logger(), "Collision costmap %s looked up at %zu points on the body axis, D* Lite "
-        "detours up to %.2f m beside the route examined %.2f m ahead", costmap_topic.c_str(),
-        collision_offsets_.size(), settings_.detour_max_offset, settings_.detour_range);
+        get_logger(), "Collision costmap %s looked up at %zu points on the body axis",
+        costmap_topic.c_str(), collision_offsets_.size());
+    }
+    const auto stop_topic = declare_parameter<std::string>("detection_stop_topic", "");
+    if (!stop_topic.empty()) {
+      detection_stop_sub_ = create_subscription<std_msgs::msg::Bool>(
+        stop_topic, rclcpp::QoS(1).transient_local(), [this](const std_msgs::msg::Bool & state) {
+          camera_stop_ = state.data;
+          if (camera_stop_) {
+            core_.command_sent({}, now().seconds());
+          }
+        });
     }
     const auto interval = positive_parameter(*this, "control_interval", 0.05);
     timer_ = create_wall_timer(std::chrono::duration<double>(interval), [this] {step();});
@@ -217,21 +226,6 @@ private:
         "late around obstacles. A reference_speed near %.2f m/s leaves the most room",
         cruise, settings_.wheel_speed_limit, settings_.wheel_speed_floor, std::max(room, 0.0),
         0.5 * (settings_.wheel_speed_limit + settings_.wheel_speed_floor));
-    }
-  }
-
-  // Cells outside the costmap count as obstacles, so a detour cannot leave it.
-  void warn_about_a_small_costmap()
-  {
-    const double ahead = settings_.detour_range +
-      *std::max_element(collision_offsets_.begin(), collision_offsets_.end());
-    const double needed = std::hypot(ahead, settings_.detour_max_offset);
-    const double covered = 0.5 * collision_.getLength().minCoeff();
-    if (settings_.detour_range > 0.0 && settings_.detour_max_offset > 0.0 && covered < needed) {
-      RCLCPP_WARN_THROTTLE(
-        get_logger(), *get_clock(), 10000, "The collision costmap reaches %.2f m from its "
-        "center, but detours examine the route up to %.2f m from the robot. Enlarge the costmap "
-        "or reduce detour_range and detour_max_offset", covered, needed);
     }
   }
 
@@ -349,7 +343,8 @@ private:
     command.twist.angular.z = input.omega;
     command_->publish(command);
     // The solver replays what the chassis received, including the stops sent outside a solve.
-    core_.command_sent(input, rclcpp::Time(command.header.stamp).seconds());
+    core_.command_sent(camera_stop_ ? VOmega{} : input,
+      rclcpp::Time(command.header.stamp).seconds());
   }
 
   void publish_predictions(const rclcpp::Time & start_time)
@@ -376,7 +371,7 @@ private:
     const rclcpp::Time stamp = now();
     if (optimal_trajectory_->get_subscription_count() > 0) {
       MarkerArray arrows;
-      arrows.markers.reserve(optimal.size() + 1);
+      arrows.markers.reserve(optimal.size());
       for (const auto & pose : optimal) {
         auto arrow = prediction_marker(
           stamp, "optimal_trajectory", static_cast<int>(arrows.markers.size()), 0.3);
@@ -390,20 +385,6 @@ private:
         arrow.color.r = 1.0f;
         arrow.color.a = 1.0f;
         arrows.markers.push_back(arrow);
-      }
-      // The way that is followed around obstacles instead of the route.
-      const auto & detour = core_.detour();
-      if (detour.size() > 1) {
-        auto line = prediction_marker(stamp, "detour", 0, 0.3);
-        line.type = Marker::LINE_STRIP;
-        line.scale.x = 0.02;
-        line.color.r = 1.0f;
-        line.color.g = 0.8f;
-        line.color.a = 0.9f;
-        for (const auto & pose : detour) {
-          line.points.push_back(marker_point(pose, 0.015));
-        }
-        arrows.markers.push_back(line);
       }
       optimal_trajectory_->publish(arrows);
     }
@@ -521,10 +502,14 @@ private:
     const auto evaluate_cost = [&](const Pose & state) {
         MapCost cost;
         const grid_map::Position position(state.x, state.y);
-        cost.distance = reference_->isInside(position) ?
-          reference_->atPosition(
-          distance_layer, position, grid_map::InterpolationMethods::INTER_LINEAR) :
-          outside_reference_distance_;
+        if (reference_->isInside(position)) {
+          const double distance = reference_->atPosition(
+            distance_layer, position, grid_map::InterpolationMethods::INTER_LINEAR);
+          // Outside the usable range of the map, the geometric route still gives a gradient.
+          if (std::isfinite(distance) && distance < outside_reference_distance_) {
+            cost.distance = distance;
+          }
+        }
         if (collision_sub_) {
           // The largest cost under the points on the body axis counts, and the deepest of
           // them in a margin. With a point on a cell of an obstacle the body is on one.
@@ -564,9 +549,7 @@ private:
     std::string obstruction;
     if (blocked) {
       const MapCost here = evaluate_cost(pose);
-      obstruction = core_.waiting_for_clear_route() ?
-        "the recorded route is obstructed in a no-detour zone" :
-        std::isfinite(here.collision) ?
+      obstruction = std::isfinite(here.collision) ?
         "every sampled trajectory runs into an obstacle" :
         here.margin > 0.0 ?
         "the robot stands within the margin of an obstacle, and every sampled trajectory "
@@ -588,8 +571,10 @@ private:
 
     // The stall timeout is for a chassis that does not follow its commands. A robot that
     // is sent a stop because of an obstacle is not expected to move.
+    const auto command = result ? result->command : VOmega{};
     const auto time = Clock::now();
-    if (blocked || !progress_pose_ || distance(pose, *progress_pose_) >= 0.05 ||
+    if (camera_stop_ || (command.v == 0.0 && command.omega == 0.0) ||
+      !progress_pose_ || distance(pose, *progress_pose_) >= 0.05 ||
       std::abs(wrap(pose.yaw - progress_pose_->yaw)) >= 0.15)
     {
       progress_pose_ = pose;
@@ -605,7 +590,7 @@ private:
         get_logger(), *get_clock(), 5000, "No trajectory keeps clear of the obstacles: %s. "
         "The command is a stop", obstruction.c_str());
     }
-    publish(blocked ? VOmega{} : result->command);
+    publish(command);
     auto feedback = std::make_shared<FollowPath::Feedback>();
     feedback->distance_to_goal = static_cast<float>(distance(pose, end_));
     goal_->publish_feedback(feedback);
@@ -620,6 +605,7 @@ private:
   const std::vector<double> collision_offsets_;
   const int sampled_points_;
   double costmap_timeout_{};
+  bool camera_stop_{};
   tf2_ros::Buffer tf_;
   tf2_ros::TransformListener listener_;
   std::shared_ptr<Goal> goal_;
@@ -641,6 +627,7 @@ private:
   rclcpp::Subscription<grid_map_msgs::msg::GridMap>::SharedPtr reference_sub_;
   rclcpp::Subscription<nav_msgs::msg::OccupancyGrid>::SharedPtr collision_sub_;
   rclcpp::Subscription<DriveState>::SharedPtr drive_sub_;
+  rclcpp::Subscription<std_msgs::msg::Bool>::SharedPtr detection_stop_sub_;
   rclcpp_action::Server<FollowPath>::SharedPtr server_;
   rclcpp::TimerBase::SharedPtr timer_;
 };

@@ -4,26 +4,26 @@ The recorded-route controller takes a `FollowPath` action and a matching
 `/reference_costmap` from the Misachiya navigation launch. It uses live
 `map → base_link` TF and publishes `geometry_msgs/msg/TwistStamped` to
 `/cmd_vel`. The action server stops the chassis on completion, cancellation,
-stale localization or collision data, and loss of route progress. With a
-collision costmap it leads the robot around obstacles on the route. The solver
-runs in every control cycle. Where no trajectory keeps clear of the obstacles,
-the command of that cycle is a stop, and the route goes on with the first
-cycle that finds one.
+stale localization or collision data, and loss of route progress. While the
+route is active and its inputs are fresh, MPPI evaluates trajectories every
+control cycle. When no trajectory keeps clear of the obstacles, it commands a
+stop and solves again on the next cycle.
 
 ## Solver
 
 The solver is the MPPI of the original `mppi_3d` package with the state
 `(x, y, yaw)` and the two inputs `(v, omega)` of a unicycle:
 
-1. Gaussian noise is drawn for every sample and step. The samples add it to
-   the solution of the previous cycle; the `exploration` share of them adds it
-   to zero input.
+1. The samples include the previous plan and a full stop. The rest perturb the previous
+   plan or explore sustained arcs and turns followed by forward motion.
 2. The rollouts run in parallel with OpenMP. Each one sums the stage cost, the
    input cost `lambda * (1 - alpha) * u' * inv(Sigma) * v` and the terminal cost.
-3. The noise of each sample is weighted by `exp(-(cost - lowest cost) / lambda)`
-   and added to the previous solution.
-4. A Savitzky-Golay filter over the past commands and the planned inputs
-   smooths the command, and the inputs are limited.
+3. MPPI averages the sampled inputs with weights
+   `exp(-(cost - lowest cost) / lambda)`.
+4. A Savitzky-Golay filter smooths the first command. The result is projected into
+   the feasible wheel speeds and checked against the same rollout constraints.
+   The lowest-cost feasible sample is used if the mean violates a constraint or
+   projects to a stop that costs more than the sample's motion.
 
 `OMP_NUM_THREADS` sets the number of threads. The commands do not depend on it.
 
@@ -65,9 +65,9 @@ state. These parts differ:
   speed and reverses it only from rest, so slower or alternating wheel
   commands are never sent. The robot drives forward with both wheels at the
   floor or faster, which limits the turn rate to
-  `(v - wheel_speed_floor) / (track_width / 2)`. When the route ahead is more
-  than 45 degrees off the heading, and at the goal yaw, it stops both wheels,
-  turns in place and stops again before it drives on.
+  `(v - wheel_speed_floor) / (track_width / 2)`. The optimizer samples forward,
+  stopped and in-place turning inputs. A rollout decelerates both wheels before
+  reversing a moving wheel.
 - A predicted pose on a cell that the robot must not be on rejects its sample.
   Without a collision costmap the action aborts when every sample is rejected.
 
@@ -82,22 +82,12 @@ controller does not look for obstacles.
 | 101 to 127 | Within the margin that is kept around an obstacle. 101 lies at its edge and 127 next to the obstacle |
 | 99, 100, unknown, any other value, outside the grid | Lethal: the body would touch an obstacle from here, or nothing is known |
 
-The original `mppi_3d` read the local costmap of `move_base`, which inflated the obstacles by
-the radius of the robot, and it followed a path that a global planner had already laid around
-them. Here the route is a recording, and nothing replans it. Three parts replace that:
+Each rollout uses the recorded route as its reference and checks its predicted footprint.
 
 - **Body.** `collision_offsets` lists distances along the body axis from the base frame. The
   costmap is looked up at each of these points of a predicted pose, and the largest cost
   counts. The costmap has to be inflated by the radius of a circle around each point, so that
   the circles cover the body. The default `[0.0]` looks only at the base frame.
-- **Detour.** The collision cost alone does not take the robot around an obstacle on the
-  route. Slowing down costs less than leaving the route, and at the wheel speed floor the
-  robot cannot turn, so it stops in front of the obstacle. Where the route up to
-  `detour_range` ahead of the robot has collision cost, D* Lite therefore searches a way
-  around it, up to `detour_max_offset` beside the route, and the robot follows that way
-  instead of the recorded route. [Detour search](#detour-search) describes it. Without cost
-  on the route the route is followed as recorded, and the commands are the same as without
-  a costmap. Either parameter at zero switches the detours off.
 - **Margin.** A robot outside of every margin enters none: a predicted pose in a margin
   rejects its sample, like one on a lethal cell. A robot that stands within a margin can leave
   it. Somebody stepped up to it, or stood behind it when the route was started. Its rollouts
@@ -121,87 +111,21 @@ them. Here the route is a recording, and nothing replans it. Three parts replace
     obstacle in front of it the robot cannot back away, so it stands.
   - A costmap without the values 101 to 127 has no margin that could be left. On a lethal cell
     the robot does not move.
-  - While the robot stands within a margin it keeps the detour it was following. A new one is
-    planned from outside the margin.
-- **Cost behind the robot.** Cost on the route that falls from the robot on, down to zero,
-  comes from an obstacle behind or beside the robot. The robot leaves it by driving on, so it
-  is no reason for a detour.
-- **Turn in place.** A turn goes on while the poses of the next three prediction steps are
-  ones the robot may be on, by the same rules as the rollouts.
-- **No trajectory.** When every sample is rejected, or the turn in place is, the command of
+- **No trajectory.** When every sample is rejected, the command of
   that cycle is a stop. The next cycle solves again from where the robot is, and the robot
-  drives on with the first one that finds a trajectory. Nothing waits and nothing times out
-  for an obstacle. Every 5 s the node warns `No trajectory keeps clear of the obstacles: ...`
+  drives on with the first one that finds a trajectory. Every 5 s the node warns `No trajectory keeps clear of the obstacles: ...`
   with the reason: every sampled trajectory runs into an obstacle, the robot stands within a
   margin and every sampled trajectory leads closer to an obstacle, or the robot stands on a
   lethal cell. `stall_timeout` (8 s) ends a route only when the robot does not move on
   commands that would move it.
 
-While a detour is followed, the distance cost refers to the detour instead of the
-`distance_error` layer, and the stops and turns in place refer to it as well. The route
-progress and the goal still follow the recorded route.
-
-### Detour search
-
-The way around obstacles is searched with D* Lite (S. Koenig and M. Likhachev, "D* Lite",
-AAAI 2002) on a lattice that follows the route.
-
-- **Lattice.** The route has a column of nodes every 0.1 m, and a column has a node every
-  0.05 m across the route, up to `detour_max_offset` on both sides. A node stands for the
-  robot at that place with the heading of the route, and takes its collision cost from the
-  costmap there.
-- **Steps.** A way leads from a node to the next column, at the same offset or one node
-  aside, which gives ramps of 1 in 2. It can also step sideways within a column, and it never
-  leads back along the route. The robot turns in place to follow a step sideways, so such a
-  step counts three times its length. It is taken only where the ramps are blocked, as with
-  an obstacle right in front of the robot.
-- **Cost.** A way costs the length of each step times the weight of the node it enters.
-  The cheapest way is followed.
-
-  | Part of the weight | Effect |
-  | --- | --- |
-  | 1 | The length of the way counts |
-  | 10 for each metre of offset from the route | The way returns to the route behind an obstacle |
-  | `31 * cost / (1 - cost)` for a collision cost from 0 to 1 | The way passes outside the graded cost when there is room, through the middle of a gap that is too narrow for that, and around a gap that is narrower still |
-  | 8 for each metre away from the detour of the solve before | The way keeps the side once chosen while both stay open |
-
-  A node on a lethal cell or within a margin is not entered.
-- **Start.** The way starts at the node beside the robot. Every node after it is one that may
-  be entered, so the way never continues behind a wall the robot is passing.
-- **Range.** The nodes up to `detour_range` ahead of the robot take their cost from the
-  costmap in every solve. The lattice is four ranges long. Its nodes behind the examined
-  range count as free until the robot gets there, as unknown ground does in D* Lite, so a
-  way goes on behind the range and returns to the route there. At the last sample of the
-  route a way arrives only on the route: the route ends where it was recorded.
-- **Repair.** D* Lite searches from the far end of the lattice back to the robot and keeps
-  the cost to arrive from every node it has looked at. In the next solve it works out again
-  only the costs that a changed node or the new place of the robot reaches. The search starts
-  with the first solve that finds cost on the route and ends when the route is free and the
-  robot is back on it. A new lattice is laid when the examined range reaches the end of the
-  one before. In the test with one obstacle 2 m ahead, the first search works out the cost of
-  about 1300 nodes. While the obstacle stands still, nine solves in ten work out none. With
-  the obstacle seen 4 cm to either side from solve to solve, a solve works out about 170.
-- **No way.** Where no way arrives behind the obstacles, the detour leads to the farthest
-  sample of the route that the robot can get to. With an obstacle on the route in front of a
-  blocked passage, the robot passes the obstacle and stops in front of the passage.
-
-With the default parameters a detour has 41 offsets, and the costmap is looked up at
-41 * 26 nodes in each solve while a detour is searched. `test/test_d_star_lite.cpp` compares
-the search with Dijkstra's algorithm on random lattices.
-
-The costmap must reach `hypot(detour_range + largest offset of collision_offsets,
-detour_max_offset)` from the robot, or the part of a detour outside it counts as blocked. The
-node warns when it is smaller. It also warns when `reference_speed` leaves less than
-0.3 rad/s between the wheel speed limit and the wheel speed floor: the robot then has to slow
-down for every turn and steers late around obstacles.
-
 ### No-detour zones
 
 A `FollowPath` goal can carry `no_detour_zones` with `start_m` and `end_m` measured along
 that goal's path. Both endpoints are included. These goals require a collision costmap.
-D* Lite returns to the recorded path before entering a zone. While approaching or following a
-zone, MPPI checks the recorded line within its forward horizon and waits if the robot's
-footprint cannot pass. The action stays active and driving resumes as soon as the line clears.
+Rollouts crossing a zone stay within `xy_goal_tolerance` of the recorded route. If the
+robot begins outside that range, it can turn in place or move closer to the route. The
+controller keeps evaluating rollouts as obstacles enter or leave the zone.
 
 ## Actuator response
 
@@ -231,8 +155,8 @@ down to rest within the one limit and speeds up within the other.
 - With a time constant or an acceleration limit, the rollouts move the wheels through the same
   response. The speed cost then uses the speed the robot reaches. The costs of the inputs stay
   on the inputs.
-- The route progress, the goal and the stops and turns in place still follow the measured
-  pose, because a wrong prediction must not skip a corner or end the route early.
+- Route progress and goal completion use the measured pose. The predicted pose starts
+  the rollouts.
 
 Take the values from recorded wheel speeds, not from the drive configuration. If a limit is
 uncertain, use the lower value: a limit that is too high leaves part of the swing, and one
@@ -245,8 +169,8 @@ While a route is followed, the node publishes in the `map` frame:
 | Topic | Type | Content |
 | --- | --- | --- |
 | `/mpc/predicted_pose` | `geometry_msgs/msg/PoseStamped` | Pose the rollouts start from, stamped with the time the command reaches the wheels |
-| `/mpc/optimal_traj` | `visualization_msgs/msg/MarkerArray` | Predicted poses of the optimal inputs as red arrows, and the detour that is followed as a yellow line (namespace `detour`) |
-| `/mpc/sampled_traj` | `visualization_msgs/msg/MarkerArray` | Every sampled trajectory: blue for the samples that count, red for the ones rejected on a lethal cell |
+| `/mpc/optimal_traj` | `visualization_msgs/msg/MarkerArray` | Predicted poses of the optimal inputs as red arrows |
+| `/mpc/sampled_traj` | `visualization_msgs/msg/MarkerArray` | Every sampled trajectory: blue for the samples that count, red for the ones rejected by a rollout constraint |
 | `/mpc/calc_time` | `std_msgs/msg/Float32` | Duration of the last solve in milliseconds |
 
 The marker arrays are built only while they have a subscriber.

@@ -2,7 +2,6 @@
 
 #include <algorithm>
 #include <chrono>
-#include <climits>
 #include <cmath>
 #include <limits>
 #include <numeric>
@@ -21,25 +20,6 @@ constexpr double max_settling_time = 10.0;
 constexpr double max_pose_age = 2.0;
 constexpr double pose_step = 0.02;
 
-// A detour is searched with D* Lite on a lattice along the route: a column of nodes for each
-// sample of the route, and in a column a node for each offset to the side.
-constexpr double detour_spacing = 0.10;  // m between the samples along the route
-constexpr double detour_step = 0.05;  // m between the offsets a sample can take
-constexpr double no_detour_check_step = 0.025;  // m along the recorded line to check for blockage
-// A way leads on to the next sample at the same offset or one step aside, which gives ramps
-// of 1 in 2. A step sideways at a sample counts as this many times its length. The robot
-// turns in place for it, so it is taken only where the ramps are blocked or cost far more.
-constexpr double detour_sideways_cost = 3.0;
-// A way costs its length times the weight of each node it enters. The weight is 1, and
-constexpr double detour_offset_cost = 10.0;  // for each metre of offset from the route,
-constexpr double detour_keep_cost = 8.0;  // for each metre away from the detour of the last solve,
-constexpr double detour_collision_cost = 31.0;  // and for a collision cost of one half.
-// Length of the lattice in detour ranges. Behind the examined range its nodes count as free
-// until the robot gets there, and a new lattice is laid when the range reaches its end.
-constexpr double detour_lattice_ranges = 4.0;
-constexpr int no_offset = INT_MIN;
-// Steps of the prediction that a turn in place is examined ahead in the costmap.
-constexpr int turn_lookahead_steps = 3;
 // Share of a margin by which a robot within it may lie deeper than it has been. It covers the
 // scatter of localization and of a costmap of cells, and the few millimetres by which a point
 // of the body beside the base frame moves in a turn in place.
@@ -269,9 +249,7 @@ std::vector<double> savitzky_golay_coefficients(int half_window, int order)
 }
 
 MppiCore::MppiCore(Settings settings)
-: settings_(settings),
-  detour_search_(
-    detour_spacing, std::hypot(detour_spacing, detour_step), detour_sideways_cost * detour_step)
+: settings_(settings)
 {
   const std::array positive{
     settings.prediction_step, settings.sigma[0], settings.sigma[1], settings.lambda,
@@ -283,7 +261,7 @@ MppiCore::MppiCore(Settings settings)
     settings.collision_weight, settings.terminal_weight, settings.control_change_weight[0],
     settings.control_change_weight[1], settings.wheel_speed_limit, settings.wheel_speed_floor,
     settings.actuator_dead_time, settings.actuator_time_constant, settings.wheel_accel_limit,
-    settings.wheel_decel_limit, settings.detour_range, settings.detour_max_offset,
+    settings.wheel_decel_limit,
   };
   if (settings.samples < 3 || settings.prediction_steps < 2 ||
     !std::all_of(positive.begin(), positive.end(),
@@ -293,7 +271,7 @@ MppiCore::MppiCore(Settings settings)
     !(settings.exploration >= 0.0 && settings.exploration <= 1.0) ||
     !(settings.alpha >= 0.0 && settings.alpha <= 1.0))
   {
-    throw std::invalid_argument("Invalid MPPI horizon, noise, limits, cost weights or detour");
+    throw std::invalid_argument("Invalid MPPI horizon, noise, limits, or cost weights");
   }
   if (!std::isfinite(settings.command_timeout) || settings.command_timeout <= 0.0) {
     throw std::invalid_argument("The command timeout must be positive and finite");
@@ -330,14 +308,14 @@ MppiCore::MppiCore(Settings settings)
 bool MppiCore::set_wheel_speed_limits(double minimum, double maximum)
 {
   if (!std::isfinite(minimum) || !std::isfinite(maximum) || minimum < 0.0 || maximum <= 0.0 ||
-    minimum > std::min(maximum, settings_.max_linear_speed))
+    minimum > std::min({maximum, settings_.max_linear_speed,
+      0.5 * settings_.track_width * settings_.max_angular_speed}))
   {
     return false;
   }
   if (minimum != wheel_min_speed_ || maximum != settings_.wheel_speed_limit) {
     wheel_min_speed_ = minimum;
     settings_.wheel_speed_limit = maximum;
-    maneuver_ = Maneuver::drive;
     reset();
   }
   return true;
@@ -385,11 +363,8 @@ void MppiCore::set_route(std::vector<Pose> route, std::vector<RouteInterval> no_
   route_ = std::move(points);
   arc_ = std::move(arcs);
   progress_ = 0.0;
-  waiting_for_clear_route_ = false;
   margin_floor_ = 0.0;
   margin_free_solves_ = 0;
-  clear_detour();
-  maneuver_ = Maneuver::drive;
   reset();
 }
 
@@ -444,9 +419,19 @@ VOmega MppiCore::limit(VOmega input, bool rotate_only) const
   input.omega = std::clamp(input.omega, -settings_.max_angular_speed, settings_.max_angular_speed);
   const double half_track = 0.5 * settings_.track_width;
   if (wheel_min_speed_ > 0.0) {
-    // Forward rollouts keep both wheels at the floor or faster. Sharper turns are made in place.
     const double fastest = settings_.wheel_speed_limit > 0.0 ?
       settings_.wheel_speed_limit : no_path;
+    // The feasible controls are forward arcs, turns in place and a stop. Project every
+    // candidate onto the same actuator limits, including the weighted MPPI solution.
+    if (input.v < 0.5 * wheel_min_speed_) {
+      const double turn_speed = half_track * std::abs(input.omega);
+      if (turn_speed < 0.5 * wheel_min_speed_) {
+        return {};
+      }
+      const double max_turn = std::min(settings_.max_angular_speed, fastest / half_track);
+      return {0.0, std::copysign(
+        std::clamp(std::abs(input.omega), wheel_min_speed_ / half_track, max_turn), input.omega)};
+    }
     input.v = std::clamp(input.v, wheel_min_speed_, std::min(settings_.max_linear_speed, fastest));
     const double max_turn = std::min(input.v - wheel_min_speed_, fastest - input.v) / half_track;
     input.omega = std::clamp(input.omega, -max_turn, max_turn);
@@ -461,129 +446,23 @@ VOmega MppiCore::limit(VOmega input, bool rotate_only) const
   return input;
 }
 
-MppiCore::Tracking MppiCore::track(bool rotate_only, const Pose & pose, double progress) const
+MppiCore::Tracking MppiCore::track(bool rotate_only, double progress) const
 {
   const double horizon = settings_.prediction_steps * settings_.prediction_step;
   const double reach = std::min(settings_.reference_speed, settings_.max_linear_speed) * horizon;
   Tracking tracking{
-    rotate_only, rotate_only || arc_.back() - progress <= reach, pose_at(progress + reach),
-    2.0 * settings_.xy_goal_tolerance, {}, false};
+    rotate_only || arc_.back() - progress <= reach, pose_at(progress + reach),
+    2.0 * settings_.xy_goal_tolerance, {}};
   const double end = progress + settings_.max_linear_speed * horizon + tracking.lookahead;
-  tracking.detoured = detoured(progress - detour_spacing, end + detour_spacing);
-  if (tracking.detoured) {
-    // The window follows the way around the obstacles, from where the pose is on that way.
-    const double from = detour_position(pose);
-    tracking.target = followed_pose(from + reach);
-    const double spacing = 0.5 * detour_spacing;
-    const double last = from + end - progress;
-    for (double length = std::max(0.0, from - spacing); length < last; length += spacing) {
-      const auto a = followed_pose(length);
-      const auto b = followed_pose(length + spacing);
-      const double span = distance(a, b);
-      if (span > 1e-6) {
-        tracking.window.push_back({a.x, a.y, b.x - a.x, b.y - a.y, span});
-      }
-    }
-    return tracking;
-  }
   auto segment = std::min<std::size_t>(
     std::upper_bound(arc_.begin(), arc_.end(), progress) - arc_.begin(), arc_.size() - 1);
   for (; segment > 0 && segment < arc_.size() && arc_[segment - 1] <= end; ++segment) {
     const auto & a = route_[segment - 1];
     const auto & b = route_[segment];
     const double length = arc_[segment] - arc_[segment - 1];
-    tracking.window.push_back({a.x, a.y, b.x - a.x, b.y - a.y, length});
+    tracking.window.push_back({a.x, a.y, b.x - a.x, b.y - a.y, length, arc_[segment - 1]});
   }
   return tracking;
-}
-
-Pose MppiCore::detour_pose(long sample, int offset) const
-{
-  auto pose = pose_at(std::min(sample * detour_spacing, arc_.back()));
-  const double across = offset * detour_step;
-  pose.x -= across * std::sin(pose.yaw);
-  pose.y += across * std::cos(pose.yaw);
-  return pose;
-}
-
-bool MppiCore::detoured(double from, double to) const
-{
-  for (const auto & node : detour_nodes_) {
-    const double arc = node.sample * detour_spacing;
-    if (node.offset != 0 && arc >= from && arc <= to) {
-      return true;
-    }
-  }
-  return false;
-}
-
-double MppiCore::detour_position(const Pose & pose) const
-{
-  double closest = no_path, position = 0.0;
-  for (std::size_t i = 1; i < detour_.size(); ++i) {
-    const auto & a = detour_[i - 1];
-    const auto & b = detour_[i];
-    const double span = detour_length_[i] - detour_length_[i - 1];
-    if (!(span > 0.0)) {
-      continue;
-    }
-    const double x = pose.x - a.x, y = pose.y - a.y;
-    const double ratio = std::clamp(
-      (x * (b.x - a.x) + y * (b.y - a.y)) / square(span), 0.0, 1.0);
-    const double error = square(x - ratio * (b.x - a.x)) + square(y - ratio * (b.y - a.y));
-    if (error < closest) {
-      closest = error;
-      position = detour_length_[i - 1] + ratio * span;
-    }
-  }
-  return position;
-}
-
-Pose MppiCore::followed_pose(double length) const
-{
-  if (detour_.empty()) {
-    return pose_at(progress_ + length);
-  }
-  if (length >= detour_length_.back()) {
-    // Behind its last node the way goes on along the route.
-    const double arc = std::min(detour_nodes_.back().sample * detour_spacing, arc_.back());
-    return pose_at(arc + length - detour_length_.back());
-  }
-  const auto end = std::upper_bound(
-    detour_length_.begin(), detour_length_.end(), std::max(length, 0.0)) - detour_length_.begin();
-  const auto & a = detour_[end - 1];
-  const auto & b = detour_[end];
-  const double ratio = (std::max(length, 0.0) - detour_length_[end - 1]) /
-    (detour_length_[end] - detour_length_[end - 1]);
-  return {a.x + ratio * (b.x - a.x), a.y + ratio * (b.y - a.y),
-    std::atan2(b.y - a.y, b.x - a.x)};
-}
-
-Pose MppiCore::pose_ahead(const Pose & pose, double progress, double distance) const
-{
-  if (!detoured(progress - detour_spacing, progress + distance + detour_spacing)) {
-    return pose_at(progress + distance);
-  }
-  return followed_pose(detour_position(pose) + distance);
-}
-
-void MppiCore::follow_detour(std::vector<DetourNode> nodes)
-{
-  detour_nodes_ = std::move(nodes);
-  detour_.clear();
-  detour_length_.clear();
-  for (const auto & node : detour_nodes_) {
-    const auto pose = detour_pose(node.sample, node.offset);
-    detour_length_.push_back(
-      detour_.empty() ? 0.0 : detour_length_.back() + distance(detour_.back(), pose));
-    detour_.push_back(pose);
-  }
-}
-
-void MppiCore::clear_detour()
-{
-  follow_detour({});
-  detour_search_.clear();
 }
 
 void MppiCore::update_margin(const MapCost & here)
@@ -611,184 +490,6 @@ double MppiCore::margin_limit() const
   return margin_floor_ > 0.0 ? margin_floor_ + margin_tolerance : 0.0;
 }
 
-bool MppiCore::protected_route_blocked(const Costmap & costmap, const MapCost & here) const
-{
-  if (!costmap || no_detour_zones_.empty()) {
-    return false;
-  }
-  const double horizon = settings_.prediction_steps * settings_.prediction_step;
-  const double reach = std::max(
-    2.0 * settings_.xy_goal_tolerance, settings_.max_linear_speed * horizon);
-  const double end = std::min(arc_.back(), progress_ + reach);
-  const auto next = std::lower_bound(
-    no_detour_zones_.begin(), no_detour_zones_.end(), progress_,
-    [](const RouteInterval & zone, double arc) {return zone.end < arc;});
-  for (auto zone = next; zone != no_detour_zones_.end() && zone->start <= end; ++zone) {
-    // Check the footprint on the recorded line, so MPPI cannot steer around a blockage
-    // on its own. Allow travel out of a margin under the same rules as the rollouts.
-    Clearance clearance(margin_limit(), here.margin);
-    const double last = std::min(zone->end, end);
-    const double first = std::max(progress_, zone->start);
-    for (double arc = first; ; arc = std::min(last, arc + no_detour_check_step)) {
-      if (!std::isfinite(clearance.cost(costmap(pose_at(arc))))) {
-        return true;
-      }
-      if (arc == last) {
-        break;
-      }
-    }
-  }
-  return false;
-}
-
-void MppiCore::plan_detour(const Pose & pose, const Costmap & costmap, bool within_margin)
-{
-  detour_expansions_ = 0;
-  if (!costmap || settings_.detour_range <= 0.0 || settings_.detour_max_offset <= 0.0) {
-    clear_detour();
-    return;
-  }
-  // A detour before a protected interval must rejoin the route by the interval's start.
-  // Keep the detour off until its first lattice column is past the protected interval.
-  const long first = static_cast<long>(progress_ / detour_spacing);
-  const auto zone = std::lower_bound(
-    no_detour_zones_.begin(), no_detour_zones_.end(), first * detour_spacing,
-    [](const RouteInterval & interval, double arc) {return interval.end < arc;});
-  const bool limited = zone != no_detour_zones_.end();
-  const long boundary = limited ? static_cast<long>(zone->start / detour_spacing) :
-    static_cast<long>(std::ceil(arc_.back() / detour_spacing));
-  if (limited && first >= boundary) {
-    clear_detour();
-    return;
-  }
-  // Within the margin of an obstacle the robot keeps the way it was following and drives out
-  // of the margin. A detour starts beside the robot, on a cell it may be on.
-  if (within_margin) {
-    return;
-  }
-  // The route ahead of the robot is sampled every detour_spacing, and each sample can move
-  // sideways in steps of detour_step.
-  const long last = std::min(boundary, static_cast<long>(
-      std::ceil(std::min(progress_ + settings_.detour_range, arc_.back()) / detour_spacing)));
-  const auto count = static_cast<std::size_t>(last - first + 1);
-  const int widest = static_cast<int>(settings_.detour_max_offset / detour_step + 1e-9);
-  const int width = 2 * widest + 1;
-
-  std::vector<Pose> centers(count);
-  std::vector<double> on_route(count);
-  for (std::size_t i = 0; i < count; ++i) {
-    centers[i] = detour_pose(first + static_cast<long>(i), 0);
-    // The cells of a margin count by their depth here, above every cost outside of a margin.
-    const auto map = costmap(centers[i]);
-    on_route[i] = map.margin > 0.0 ? 1.0 + map.margin : map.collision;
-  }
-  // Cost that falls along the route from the robot on, down to zero, comes from an obstacle
-  // behind or beside the robot. The robot leaves it by driving on, so it is nothing to go
-  // around, and the samples up to its end are passed free of charge.
-  std::size_t left_behind = 0;
-  while (left_behind + 1 < count && on_route[left_behind + 1] < on_route[left_behind]) {
-    ++left_behind;
-  }
-  if (on_route[left_behind] > 0.0) {
-    left_behind = 0;
-  }
-  // Without cost on the route ahead and without a detour to return from, the route stays as
-  // recorded, and the search ends.
-  bool obstructed = false;
-  for (std::size_t i = left_behind; i < count; ++i) {
-    obstructed = obstructed || !(on_route[i] <= 0.0);
-  }
-  for (const auto & node : detour_nodes_) {
-    obstructed = obstructed || (node.offset != 0 && node.sample >= first);
-  }
-  if (!obstructed || widest < 1) {
-    clear_detour();
-    return;
-  }
-
-  // The search goes on from the solve before on the same lattice. A new lattice is laid for
-  // the first search, and when the examined range reaches the end of the one before.
-  // The goal and the start of a protected interval must be reached on the recorded route.
-  if (detour_search_.empty() || detour_search_.rows() != width || first < lattice_first_ ||
-    last >= lattice_first_ + detour_search_.columns())
-  {
-    const long length = std::max(
-      last - first, std::lround(detour_lattice_ranges * settings_.detour_range / detour_spacing));
-    const long end = std::min(boundary, first + length);
-    lattice_first_ = first;
-    detour_search_.reset(static_cast<int>(end - first + 1), width, end == boundary ? widest : -1);
-  }
-  const long lattice_last = lattice_first_ + detour_search_.columns() - 1;
-
-  // The collision cost of every node in the examined range. The costmap may be called from
-  // several threads at once.
-  std::vector<double> collision(count * width);
-  #pragma omp parallel for schedule(static)
-  for (long index = 0; index < static_cast<long>(collision.size()); ++index) {
-    const auto & center = centers[index / width];
-    const double offset = (index % width - widest) * detour_step;
-    collision[index] = costmap(
-      {center.x - offset * std::sin(center.yaw), center.y + offset * std::cos(center.yaw),
-        center.yaw}).collision;
-  }
-  // The offset that the detour of the last solve had at each sample, where it had one.
-  std::vector<int> kept(lattice_last - first + 1, no_offset);
-  for (const auto & node : detour_nodes_) {
-    if (node.sample >= first && node.sample <= lattice_last) {
-      kept[node.sample - first] = node.offset;
-    }
-  }
-  // The weight of a node: its offset, its collision cost on a scale that rises steeply towards
-  // an obstacle, and its distance from the last detour, which keeps the side once chosen. A
-  // lethal node is not entered. D* Lite repairs its search where a weight has changed.
-  for (long sample = first; sample <= lattice_last; ++sample) {
-    const auto i = static_cast<std::size_t>(sample - first);
-    for (int k = -widest; k <= widest; ++k) {
-      // Behind the examined range nothing is known yet, and the nodes count as free.
-      double cost = i < count ? std::max(collision[i * width + k + widest], 0.0) : 0.0;
-      if (i < left_behind && cost < 1.0) {
-        cost = 0.0;
-      }
-      double weight = DStarLite::blocked;
-      if (cost < 1.0) {
-        const double offset = k * detour_step;
-        weight = 1.0 + detour_offset_cost * std::abs(offset) +
-          detour_collision_cost * cost / (1.0 - cost);
-        if (kept[i] != no_offset) {
-          weight += detour_keep_cost * std::abs(offset - kept[i] * detour_step);
-        }
-      }
-      detour_search_.set_weight(static_cast<int>(sample - lattice_first_), k + widest, weight);
-    }
-  }
-
-  // The way starts at the node beside the robot. The search does not ask for the weight of
-  // that node: the robot is there. Every other node of the way is one that may be entered,
-  // so the way never continues behind a wall the robot is passing. Where every way is
-  // blocked, it leads as far as the robot can get.
-  const double beside = -(pose.x - centers[0].x) * std::sin(centers[0].yaw) +
-    (pose.y - centers[0].y) * std::cos(centers[0].yaw);
-  const int here = std::clamp(static_cast<int>(std::lround(beside / detour_step)), -widest, widest);
-  detour_search_.plan(static_cast<int>(first - lattice_first_), here + widest);
-  detour_expansions_ = detour_search_.expansions();
-  std::vector<DetourNode> nodes;
-  bool beside_route = false;
-  for (const auto & node : detour_search_.way()) {
-    nodes.push_back({lattice_first_ + node.column, node.row - widest});
-    beside_route = beside_route || nodes.back().offset != 0;
-    // Back on the route behind the examined range, the way stays on it.
-    if (nodes.back().sample >= last && nodes.back().offset == 0) {
-      break;
-    }
-  }
-  if (!beside_route || nodes.size() < 2 ||
-    (limited && last == boundary && (nodes.back().sample != boundary || nodes.back().offset != 0)))
-  {
-    nodes.clear();
-  }
-  follow_detour(std::move(nodes));
-}
-
 void MppiCore::sample_noise()
 {
   const int steps = settings_.prediction_steps;
@@ -804,6 +505,28 @@ void MppiCore::sample_noise()
       noise[step].omega = omega_noise(random);
     }
   }
+}
+
+VOmega MppiCore::explore(int sample, int count, int step, VOmega noise) const
+{
+  // Explore sustained steering in both directions and turns followed by forward motion.
+  // Step-wise noise around the last solution alone rarely samples a complete turn.
+  const int pair = sample / 2;
+  const double direction = sample % 2 == 0 ? -1.0 : 1.0;
+  const double fraction = (pair / 3 + 1.0) / std::ceil(count / 6.0);
+  const double angular = direction * settings_.max_angular_speed;
+  const double speed = std::min(settings_.reference_speed, settings_.max_linear_speed);
+  const int steps = settings_.prediction_steps;
+  if (pair % 3 == 0 && count > 2) {
+    const double forward = std::max(
+      0.65 * speed, wheel_min_speed_ + 0.5 * settings_.track_width * std::abs(angular * fraction));
+    return {forward + noise.v, angular * fraction + noise.omega};
+  }
+  const int turn_steps = pair % 3 == 1 ? static_cast<int>(fraction * steps) : steps;
+  if (step < turn_steps) {
+    return {0.0, angular + noise.omega};
+  }
+  return {speed + noise.v, noise.omega};
 }
 
 bool MppiCore::wheels_modelled() const
@@ -886,7 +609,7 @@ std::optional<MppiCore::Start> MppiCore::predict(const Pose & pose, const Timing
   while (next < sent_.size() && arrival(next) <= time) {
     ++next;
   }
-  Start start{pose, {}, modelled};
+  Start start{pose, {}, modelled, {}};
   if (modelled && next > 0 && time < arrival(next - 1) + settings_.command_timeout) {
     // The wheels have settled on the command that acts on them at the start of the replay.
     const auto & command = sent_[next - 1].command;
@@ -923,39 +646,60 @@ std::optional<MppiCore::Start> MppiCore::predict(const Pose & pose, const Timing
   return start;
 }
 
+MppiCore::RouteMatch MppiCore::match(const Pose & pose, const Tracking & tracking) const
+{
+  if (tracking.window.empty()) {
+    return {0, 0.0, arc_.back(), distance(pose, route_.back())};
+  }
+  RouteMatch nearest{};
+  double closest = no_path;
+  for (std::size_t i = 0; i < tracking.window.size(); ++i) {
+    const auto & segment = tracking.window[i];
+    const double x = pose.x - segment.x, y = pose.y - segment.y;
+    const double ratio = std::clamp(
+      (x * segment.dx + y * segment.dy) / square(segment.length), 0.0, 1.0);
+    const double error = square(x - ratio * segment.dx) + square(y - ratio * segment.dy);
+    if (error < closest) {
+      closest = error;
+      const double along = ratio * segment.length;
+      nearest = {i, along, segment.arc + along, 0.0};
+    }
+  }
+  nearest.distance = std::sqrt(closest);
+  return nearest;
+}
+
+bool MppiCore::leaves_no_detour_zone(const RouteMatch & previous, const RouteMatch & next) const
+{
+  if (next.distance <= settings_.xy_goal_tolerance) {
+    return false;
+  }
+  const double first = std::min(previous.arc, next.arc);
+  const double last = std::max(previous.arc, next.arc);
+  const auto zone = std::lower_bound(
+    no_detour_zones_.begin(), no_detour_zones_.end(), first,
+    [](const RouteInterval & interval, double arc) {return interval.end < arc;});
+  // An off-route start can recover into the corridor. A stopped or turning robot can stay
+  // where it is, and travel outside the corridor must bring it closer to the route.
+  return zone != no_detour_zones_.end() && zone->start <= last &&
+         (next.distance > previous.distance + 1e-6 ||
+         (std::abs(next.arc - previous.arc) > 1e-6 && next.distance >= previous.distance - 1e-6));
+}
+
 double MppiCore::stage_cost(
   const Pose & state, double forward_speed, const VOmega & input, const VOmega & previous,
-  const Tracking & tracking, const MapCost & map) const
+  const Tracking & tracking, const RouteMatch & nearest, const MapCost & map) const
 {
   const auto & goal = route_.back();
   const double goal_distance = distance(state, goal);
-
-  // Nearest point of the route section ahead of the robot.
-  double route_distance = goal_distance;
   Pose ahead = goal;
   if (!tracking.window.empty()) {
-    std::size_t nearest = 0;
-    double along = 0.0;
-    double closest = no_path;
-    for (std::size_t i = 0; i < tracking.window.size(); ++i) {
-      const auto & segment = tracking.window[i];
-      const double x = state.x - segment.x, y = state.y - segment.y;
-      const double ratio = std::clamp(
-        (x * segment.dx + y * segment.dy) / square(segment.length), 0.0, 1.0);
-      const double error = square(x - ratio * segment.dx) + square(y - ratio * segment.dy);
-      if (error < closest) {
-        closest = error;
-        nearest = i;
-        along = ratio * segment.length;
-      }
+    std::size_t index = nearest.segment;
+    double along = nearest.along + tracking.lookahead;
+    while (along > tracking.window[index].length && index + 1 < tracking.window.size()) {
+      along -= tracking.window[index++].length;
     }
-    route_distance = std::sqrt(closest);
-    // Walk the lookahead distance along the route from there.
-    along += tracking.lookahead;
-    while (along > tracking.window[nearest].length && nearest + 1 < tracking.window.size()) {
-      along -= tracking.window[nearest++].length;
-    }
-    const auto & segment = tracking.window[nearest];
+    const auto & segment = tracking.window[index];
     const double ratio = std::min(along / segment.length, 1.0);
     ahead = {segment.x + ratio * segment.dx, segment.y + ratio * segment.dy,
       std::atan2(segment.dy, segment.dx)};
@@ -977,40 +721,58 @@ double MppiCore::stage_cost(
       settings_.heading_weight * square(heading_error);
   }
   return cost + settings_.distance_weight *
-         (tracking.detoured ? route_distance : map.distance.value_or(route_distance)) +
+         map.distance.value_or(nearest.distance) +
          settings_.control_change_weight[0] * square(input.v - previous.v) +
          settings_.control_change_weight[1] * square(input.omega - previous.omega);
 }
 
 double MppiCore::rollout(
-  const Start & start, const VOmega * controls, Pose * states, const Tracking & tracking,
+  const Start & start, VOmega * controls, Pose * states, const Tracking & tracking,
   const Costmap & costmap) const
 {
   const double input_weight = settings_.lambda * (1.0 - settings_.alpha);
   Pose state = start.pose;
   Wheels wheels = start.wheels;
   VOmega previous = last_command_;
-  Clearance clearance(margin_limit(), start.margin);
-  double cost = 0.0;
+  Clearance clearance(margin_limit(), start.cost.margin);
+  double cost = !std::isfinite(start.cost.collision) && !(start.cost.margin > 0.0) ? no_path : 0.0;
+  const double half_track = 0.5 * settings_.track_width;
+  const double stopped = 0.5 * wheel_min_speed_;
+  const auto reverses = [stopped](double speed, double target) {
+      return std::abs(speed) > stopped && speed * target < 0.0;
+    };
+  auto position = no_detour_zones_.empty() ? RouteMatch{} : match(state, tracking);
   for (int step = 0; step < settings_.prediction_steps; ++step) {
-    const auto & input = controls[step];
+    auto & input = controls[step];
+    const double turn = half_track * input.omega;
+    const std::array<double, 2> target{input.v - turn, input.v + turn};
+    if (wheel_min_speed_ > 0.0 &&
+      (reverses(wheels.speed[0], target[0]) || reverses(wheels.speed[1], target[1])))
+    {
+      // Reversing wheels must decelerate first. This applies to every sampled trajectory.
+      input = {};
+    }
     double forward_speed = input.v;
     if (start.wheels_modelled) {
-      // The robot moves at the speeds the wheels reach, which trail the inputs.
       const auto motion = drive(wheels, input, settings_.prediction_step);
       state = advance_midway(state, motion, settings_.prediction_step);
       forward_speed = motion.v;
     } else {
       state = advance(state, input, settings_.prediction_step);
+      const double applied_turn = half_track * input.omega;
+      wheels.speed = {input.v - applied_turn, input.v + applied_turn};
     }
-    if (states) {
-      states[step] = state;
-    }
+    states[step] = state;
     const auto map = costmap ? costmap(state) : MapCost{};
-    cost += stage_cost(state, forward_speed, input, previous, tracking, map) +
+    const auto nearest = match(state, tracking);
+    if (!no_detour_zones_.empty() && leaves_no_detour_zone(position, nearest)) {
+      cost = no_path;
+    }
+    cost += stage_cost(state, forward_speed, input, previous, tracking, nearest, map) +
       settings_.collision_weight * clearance.cost(map) +
       input_weight * (nominal_[step].v * input.v / settings_.sigma[0] +
       nominal_[step].omega * input.omega / settings_.sigma[1]);
+    position = nearest;
     previous = input;
   }
   const double error = distance(state, tracking.target);
@@ -1031,8 +793,6 @@ VOmega MppiCore::smooth(const std::vector<VOmega> & controls)
     filtered.v += filter_coefficients_[i] * input.v;
     filtered.omega += filter_coefficients_[i] * input.omega;
   }
-  std::rotate(filter_history_.begin(), filter_history_.begin() + 1, filter_history_.end());
-  filter_history_.back() = filtered;
   return filtered;
 }
 
@@ -1040,7 +800,7 @@ void MppiCore::reset()
 {
   // With a wheel speed floor the plan starts at the slowest forward speed. Around zero input
   // every sample would be raised to that same speed, and their costs would not tell them apart.
-  std::fill(nominal_.begin(), nominal_.end(), limit({}, false));
+  std::fill(nominal_.begin(), nominal_.end(), VOmega{wheel_min_speed_, 0.0});
   std::fill(filter_history_.begin(), filter_history_.end(), VOmega{});
   last_command_ = {};
 }
@@ -1062,7 +822,6 @@ std::optional<Solution> MppiCore::optimize(
 {
   const auto started = std::chrono::steady_clock::now();
   optimal_.clear();
-  waiting_for_clear_route_ = false;
   if (route_.empty() || !finite(pose) || !std::isfinite(measured.v) ||
     !std::isfinite(measured.omega))
   {
@@ -1071,7 +830,6 @@ std::optional<Solution> MppiCore::optimize(
   update_progress(pose);
   const MapCost here = costmap ? costmap(pose) : MapCost{};
   update_margin(here);
-  plan_detour(pose, costmap, here.margin > 0.0);
   const auto & goal = route_.back();
   const bool rotate_only = arc_.back() - progress_ <= 2.0 * settings_.xy_goal_tolerance &&
     distance(pose, goal) <= settings_.xy_goal_tolerance;
@@ -1079,74 +837,8 @@ std::optional<Solution> MppiCore::optimize(
     reset();
     return Solution{{}, true};
   }
-  if (protected_route_blocked(costmap, here)) {
-    waiting_for_clear_route_ = true;
-    reset();
-    return std::nullopt;
-  }
-  if (wheel_min_speed_ > 0.0) {
-    const auto lookahead = pose_ahead(pose, progress_, 2.0 * settings_.xy_goal_tolerance);
-    const double target = rotate_only ? goal.yaw :
-      std::atan2(lookahead.y - pose.y, lookahead.x - pose.x);
-    const double error = wrap(target - pose.yaw);
-    const double half_track = 0.5 * settings_.track_width;
-    if (maneuver_ == Maneuver::drive && (rotate_only || std::abs(error) > pi / 4.0)) {
-      maneuver_ = Maneuver::brake;
-    } else if (maneuver_ == Maneuver::turn) {
-      // A sign change near half a turn is the angle wrapping, not the target being passed.
-      const bool passed = error * turn_direction_ < 0.0 && std::abs(error) < pi / 2.0;
-      if (passed || (!rotate_only && std::abs(error) <= pi / 8.0)) {
-        maneuver_ = Maneuver::brake;
-      }
-    }
-    if (maneuver_ == Maneuver::brake) {
-      // Sensorless ESCs start a wheel at the floor speed and reverse it only from rest. Both
-      // wheels stop between driving and turning so that they start the next maneuver together.
-      reset();
-      const double creep = 0.5 * wheel_min_speed_;
-      if (std::abs(measured.v) > creep || half_track * std::abs(measured.omega) > creep) {
-        return Solution{};
-      }
-      if (rotate_only || std::abs(error) > pi / 8.0) {
-        maneuver_ = Maneuver::turn;
-        turn_direction_ = std::copysign(1.0, error);
-      } else {
-        maneuver_ = Maneuver::drive;
-      }
-    }
-    if (maneuver_ == Maneuver::turn) {
-      reset();
-      const double min_turn = wheel_min_speed_ / half_track;
-      const double max_turn = settings_.wheel_speed_limit > 0.0 ?
-        std::min(settings_.max_angular_speed, settings_.wheel_speed_limit / half_track) :
-        settings_.max_angular_speed;
-      if (max_turn < min_turn) {
-        return std::nullopt;
-      }
-      // The direction is kept for the whole turn so the ESCs can complete acquisition.
-      const double rate = turn_direction_ * std::clamp(3.0 * std::abs(error), min_turn, max_turn);
-      if (costmap) {
-        // The body swings around the base frame. The turn goes on while the poses it reaches
-        // next are ones the robot may be on.
-        if (!std::isfinite(here.collision) && !(here.margin > 0.0)) {
-          return std::nullopt;
-        }
-        Clearance clearance(margin_limit(), here.margin);
-        for (int step = 1; step <= turn_lookahead_steps; ++step) {
-          const Pose ahead{pose.x, pose.y, pose.yaw + step * rate * settings_.prediction_step};
-          if (!std::isfinite(clearance.cost(costmap(ahead)))) {
-            return std::nullopt;
-          }
-        }
-      }
-      return Solution{{0.0, rate}, false};
-    }
-  }
-
-  // The measured pose decided the progress and the maneuver above. The rollouts start where the
-  // robot is predicted to be when this command reaches the wheels, and follow the route from
-  // the position of that pose along it.
-  Start start{pose, {}, false};
+  // Start rollouts where the next command will reach the wheels.
+  Start start{pose, {}, false, here};
   double progress = progress_;
   if (timing) {
     if (const auto predicted = predict(pose, *timing)) {
@@ -1154,26 +846,39 @@ std::optional<Solution> MppiCore::optimize(
       progress = project(start.pose, progress_);
     }
   }
-  if (costmap) {
-    start.margin = costmap(start.pose).margin;
+  if (!start.wheels_modelled) {
+    const double turn = 0.5 * settings_.track_width * measured.omega;
+    start.wheels.speed = {measured.v - turn, measured.v + turn};
   }
-  const auto tracking = track(rotate_only, start.pose, progress);
+  if (costmap) {
+    start.cost = costmap(start.pose);
+    if (!std::isfinite(here.collision) && !(here.margin > 0.0)) {
+      start.cost = here;
+    }
+  }
+  const auto tracking = track(rotate_only, progress);
   const int samples = settings_.samples;
   const int steps = settings_.prediction_steps;
   if (!settings_.reduce_computation) {
     sample_noise();
   }
 
-  // Sample around the previous solution, and around zero input for the exploring share.
-  const int exploiting = static_cast<int>((1.0 - settings_.exploration) * samples);
+  // Keep a stop and the previous plan in the population. The other candidates perturb
+  // the previous plan or explore new motion over the horizon.
+  const int exploiting = std::clamp(
+    static_cast<int>((1.0 - settings_.exploration) * samples), 2, samples);
   #pragma omp parallel for schedule(static)
   for (int sample = 0; sample < samples; ++sample) {
     const auto row = static_cast<std::size_t>(sample) * steps;
     for (int step = 0; step < steps; ++step) {
-      VOmega input = noise_[row + step];
-      if (sample < exploiting) {
-        input.v += nominal_[step].v;
-        input.omega += nominal_[step].omega;
+      VOmega input;
+      if (sample == 1) {
+        input = nominal_[step];
+      } else if (sample >= exploiting) {
+        input = explore(sample - exploiting, samples - exploiting, step, noise_[row + step]);
+      } else if (sample > 1) {
+        input = {nominal_[step].v + noise_[row + step].v,
+          nominal_[step].omega + noise_[row + step].omega};
       }
       controls_[row + step] = limit(input, rotate_only);
     }
@@ -1186,22 +891,26 @@ std::optional<Solution> MppiCore::optimize(
     // The start of the rejected rollouts is kept, so that they can still be drawn.
     optimal_.assign(1, start.pose);
     reset();
+    calculation_time_ms_ = std::chrono::duration<double, std::milli>(
+      std::chrono::steady_clock::now() - started).count();
     return std::nullopt;
   }
 
-  // Add the noise of each sample to the previous solution, weighted by its cost.
+  // MPPI weights the feasible inputs by their trajectory costs.
   double total = 0.0;
-  for (const double cost : costs_) {
-    total += std::exp(-(cost - *best) / settings_.lambda);
-  }
-  auto optimum = nominal_;
+  auto optimum = std::vector<VOmega>(steps);
   for (int sample = 0; sample < samples; ++sample) {
-    const double weight = std::exp(-(costs_[sample] - *best) / settings_.lambda) / total;
-    const auto * noise = noise_.data() + static_cast<std::size_t>(sample) * steps;
+    const double weight = std::exp(-(costs_[sample] - *best) / settings_.lambda);
+    total += weight;
+    const auto * controls = controls_.data() + static_cast<std::size_t>(sample) * steps;
     for (int step = 0; step < steps; ++step) {
-      optimum[step].v += weight * noise[step].v;
-      optimum[step].omega += weight * noise[step].omega;
+      optimum[step].v += weight * controls[step].v;
+      optimum[step].omega += weight * controls[step].omega;
     }
+  }
+  for (auto & input : optimum) {
+    input.v /= total;
+    input.omega /= total;
   }
   if (settings_.use_sg_filter) {
     optimum.front() = smooth(optimum);
@@ -1212,14 +921,21 @@ std::optional<Solution> MppiCore::optimize(
 
   optimal_.resize(steps + 1);
   optimal_.front() = start.pose;
-  if (!std::isfinite(rollout(start, optimum.data(), optimal_.data() + 1, tracking, costmap))) {
-    // The weighted mean of collision-free inputs can still produce a collision.
-    const auto row = static_cast<std::size_t>(best - costs_.begin()) * steps;
+  const auto row = static_cast<std::size_t>(best - costs_.begin()) * steps;
+  const double cost = rollout(start, optimum.data(), optimal_.data() + 1, tracking, costmap);
+  const bool projected_stop = optimum.front().v == 0.0 && optimum.front().omega == 0.0 &&
+    (controls_[row].v != 0.0 || controls_[row].omega != 0.0);
+  if (!std::isfinite(cost) || (projected_stop && cost > *best)) {
+    // Projection of the weighted mean can lose the movement of a better feasible sample.
     std::copy_n(controls_.begin() + row, steps, optimum.begin());
     std::copy_n(states_.begin() + row, steps, optimal_.begin() + 1);
   }
 
   last_command_ = optimum.front();
+  if (settings_.use_sg_filter) {
+    std::rotate(filter_history_.begin(), filter_history_.begin() + 1, filter_history_.end());
+    filter_history_.back() = last_command_;
+  }
   nominal_ = std::move(optimum);
   calculation_time_ms_ = std::chrono::duration<double, std::milli>(
     std::chrono::steady_clock::now() - started).count();
@@ -1258,21 +974,6 @@ const std::vector<Pose> & MppiCore::sampled_states() const
 const std::vector<double> & MppiCore::sample_costs() const
 {
   return costs_;
-}
-
-const std::vector<Pose> & MppiCore::detour() const
-{
-  return detour_;
-}
-
-bool MppiCore::waiting_for_clear_route() const
-{
-  return waiting_for_clear_route_;
-}
-
-std::size_t MppiCore::detour_expansions() const
-{
-  return detour_expansions_;
 }
 
 double MppiCore::calculation_time_ms() const
