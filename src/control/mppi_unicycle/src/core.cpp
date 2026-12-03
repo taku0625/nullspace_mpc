@@ -273,6 +273,11 @@ MppiCore::MppiCore(Settings settings)
   {
     throw std::invalid_argument("Invalid MPPI horizon, noise, limits, or cost weights");
   }
+  const int points = settings.sampling_control_points;
+  if (points != 0 && (points < 2 || points > settings.prediction_steps)) {
+    throw std::invalid_argument(
+            "sampling_control_points must be zero or between 2 and prediction_steps");
+  }
   if (!std::isfinite(settings.command_timeout) || settings.command_timeout <= 0.0) {
     throw std::invalid_argument("The command timeout must be positive and finite");
   }
@@ -302,6 +307,22 @@ MppiCore::MppiCore(Settings settings)
   states_.resize(size);
   costs_.resize(settings.samples);
   nominal_.resize(settings.prediction_steps);
+  if (points > 0 && points < settings.prediction_steps) {
+    noise_points_.resize(static_cast<std::size_t>(settings.samples) * points);
+    noise_interpolation_.reserve(settings.prediction_steps);
+    for (int step = 0; step < settings.prediction_steps; ++step) {
+      const double position = static_cast<double>(step) * (points - 1) /
+        (settings.prediction_steps - 1);
+      const int segment = std::min(static_cast<int>(position), points - 2);
+      const double t = position - segment, t2 = t * t, t3 = t2 * t;
+      // Uniform Catmull-Rom basis. Repeating the endpoint supplies the missing outer point
+      // at each end. The first and last prediction inputs land on the endpoint control points.
+      noise_interpolation_.push_back({
+        {std::max(0, segment - 1), segment, segment + 1, std::min(points - 1, segment + 2)},
+        {-0.5 * t + t2 - 0.5 * t3, 1.0 - 2.5 * t2 + 1.5 * t3,
+          0.5 * t + 2.0 * t2 - 1.5 * t3, -0.5 * t2 + 0.5 * t3}});
+    }
+  }
   sample_noise();
 }
 
@@ -493,6 +514,8 @@ double MppiCore::margin_limit() const
 void MppiCore::sample_noise()
 {
   const int steps = settings_.prediction_steps;
+  const bool interpolate = !noise_interpolation_.empty();
+  const int points = interpolate ? settings_.sampling_control_points : steps;
   const std::uint64_t draw = mix(mix(settings_.random_seed) + noise_draws_++);
   #pragma omp parallel for schedule(static)
   for (int sample = 0; sample < settings_.samples; ++sample) {
@@ -500,9 +523,22 @@ void MppiCore::sample_noise()
     std::normal_distribution<double> v_noise(0.0, settings_.sigma[0]);
     std::normal_distribution<double> omega_noise(0.0, settings_.sigma[1]);
     auto * noise = noise_.data() + static_cast<std::size_t>(sample) * steps;
-    for (int step = 0; step < steps; ++step) {
-      noise[step].v = v_noise(random);
-      noise[step].omega = omega_noise(random);
+    auto * knots = interpolate ?
+      noise_points_.data() + static_cast<std::size_t>(sample) * points : noise;
+    for (int point = 0; point < points; ++point) {
+      knots[point].v = v_noise(random);
+      knots[point].omega = omega_noise(random);
+    }
+    if (interpolate) {
+      for (int step = 0; step < steps; ++step) {
+        VOmega input;
+        const auto & blend = noise_interpolation_[step];
+        for (std::size_t i = 0; i < blend.points.size(); ++i) {
+          input.v += blend.weights[i] * knots[blend.points[i]].v;
+          input.omega += blend.weights[i] * knots[blend.points[i]].omega;
+        }
+        noise[step] = input;
+      }
     }
   }
 }

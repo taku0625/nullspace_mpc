@@ -27,6 +27,31 @@ The solver is the MPPI of the original `mppi_3d` package with the state
 
 `OMP_NUM_THREADS` sets the number of threads. The commands do not depend on it.
 
+### Sampling a longer horizon
+
+`sampling_control_points` enables sparse noise sampling. For example, with
+`prediction_steps: 50`, `prediction_step: 0.10` and `sampling_control_points: 11`,
+each candidate draws eleven `(v, omega)` perturbations over a five-second horizon.
+A uniform [Catmull-Rom spline](https://zenn.dev/mushe/articles/92c65e0c8023aa)
+interpolates them onto all fifty prediction steps before they perturb the nominal
+plan or the exploration inputs. The first and last control points cover the first
+and last prediction inputs; the missing outer neighbors repeat the endpoints.
+The spline basis is precomputed and the sampling remains deterministic for a given
+seed, including with `reduce_computation`.
+
+This correlates adjacent perturbations, so longer horizons can sample sustained
+motion with fewer random values. It does not reduce the number of simulated states:
+wheel limits, actuator response, obstacle costs and no-detour constraints still apply
+at every prediction step, including between the control points. Spline overshoot is
+projected through the same input limits as every other candidate. Increasing the
+horizon still increases rollout time and memory; check `/mpc/calc_time` against
+`control_interval` when tuning it.
+
+The default `sampling_control_points: 0` retains independent noise at every step.
+Otherwise the value must be between two and `prediction_steps`. Setting it equal
+to `prediction_steps` also retains independent sampling. `sigma` is the standard
+deviation at the control points; interpolation changes the variance between them.
+
 | Parameter | `mppi_3d` name |
 | --- | --- |
 | `samples`, `prediction_steps`, `prediction_step` | `num_samples`, `prediction_horizon`, `step_len_sec` |

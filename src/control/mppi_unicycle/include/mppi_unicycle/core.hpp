@@ -28,6 +28,9 @@ struct Settings
   int samples{512};
   int prediction_steps{25};
   double prediction_step{0.10};
+  // Draw noise at this many equally spaced control points and interpolate it with a
+  // Catmull-Rom spline. Zero draws independent noise at every prediction step.
+  int sampling_control_points{0};
   double exploration{0.1};  // Share of the samples drawn around zero instead of the last solution.
   double lambda{1.0};
   double alpha{0.975};  // Scales the input cost by lambda * (1 - alpha).
@@ -186,6 +189,12 @@ private:
     VOmega command;
   };
 
+  struct NoiseInterpolation
+  {
+    std::array<int, 4> points;
+    std::array<double, 4> weights;
+  };
+
   Pose pose_at(double arc) const;
   void update_margin(const MapCost & here);
   double margin_limit() const;  // Deepest that a way may pass through a margin. Zero: not at all.
@@ -226,6 +235,8 @@ private:
 
   // The sample buffers hold one row of prediction_steps entries per sample.
   std::vector<VOmega> noise_;
+  std::vector<VOmega> noise_points_;  // Sparse noise before interpolation, one row per sample.
+  std::vector<NoiseInterpolation> noise_interpolation_;  // Precomputed for every prediction step.
   std::vector<VOmega> controls_;
   std::vector<Pose> states_;
   std::vector<double> costs_;

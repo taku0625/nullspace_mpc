@@ -343,6 +343,203 @@ TEST(UnicycleMppi, ComputesSavitzkyGolayWeights)
   EXPECT_THROW(savitzky_golay_coefficients(2, 5), std::invalid_argument);
 }
 
+TEST(UnicycleMppi, InterpolatesSparseNoiseWithCatmullRomAtThePredictionStep)
+{
+  for (const int points : {2, 3, 11}) {
+    Settings settings;
+    settings.samples = 3;  // Stop, nominal plan, and one perturbed plan.
+    settings.prediction_steps = points;
+    settings.exploration = 0.0;
+    settings.use_sg_filter = false;
+    settings.wheel_speed_floor = 0.0;
+    settings.max_angular_speed = 10.0;  // Leave the noise below the projection limits.
+    MppiCore independent(settings);
+    settings.prediction_steps = 6 * (points - 1) + 1;
+    settings.sampling_control_points = points;
+    MppiCore interpolated(settings);
+    for (auto * controller : {&independent, &interpolated}) {
+      controller->set_route({{}, {10.0, 0.0, 0.0}});
+      ASSERT_TRUE(controller->solve({}, {}, {}));
+    }
+
+    // Recover the actual angular inputs from the sampled poses, including rejected samples.
+    const auto angular = [&](const MppiCore & controller, int steps, int step) {
+        const auto & states = controller.sampled_states();
+        const int row = 2 * steps;
+        const double before = step == 0 ? 0.0 : states[row + step - 1].yaw;
+        return wrap(states[row + step].yaw - before) / settings.prediction_step;
+      };
+    const auto knot = [&](int point) {
+        return angular(independent, points, std::clamp(point, 0, points - 1));
+      };
+    ASSERT_EQ(interpolated.sampled_states().size(), 3u * settings.prediction_steps);
+    for (int point = 0; point < points; ++point) {
+      EXPECT_NEAR(angular(interpolated, settings.prediction_steps, 6 * point), knot(point), 1e-12);
+    }
+    for (int segment = 0; segment < points - 1; ++segment) {
+      // At t = 1/2 the uniform Catmull-Rom basis is (-1, 9, 9, -1) / 16.
+      // Clamped neighbors also exercise the start and end of a two-control-point spline.
+      const double midpoint = (-knot(segment - 1) + 9.0 * knot(segment) +
+        9.0 * knot(segment + 1) - knot(segment + 2)) / 16.0;
+      EXPECT_NEAR(
+        angular(interpolated, settings.prediction_steps, 6 * segment + 3), midpoint, 1e-12);
+    }
+  }
+}
+
+TEST(UnicycleMppi, KeepsIndependentSamplingWhenEveryStepIsAControlPoint)
+{
+  for (const bool reuse : {false, true}) {
+    Settings settings;
+    settings.reduce_computation = reuse;
+    MppiCore independent(settings);
+    settings.sampling_control_points = settings.prediction_steps;
+    MppiCore explicit_points(settings);
+    const std::vector<Pose> route{{}, {0.5, 0.0, 0.0}, {1.0, 0.3, 0.6}};
+    independent.set_route(route);
+    explicit_points.set_route(route);
+    Pose pose;
+    VOmega measured;
+    for (int cycle = 0; cycle < 8; ++cycle) {
+      const auto a = independent.solve(pose, measured, {});
+      const auto b = explicit_points.solve(pose, measured, {});
+      ASSERT_TRUE(a && b);
+      EXPECT_EQ(a->command.v, b->command.v);
+      EXPECT_EQ(a->command.omega, b->command.omega);
+      EXPECT_EQ(independent.sample_costs(), explicit_points.sample_costs());
+      measured = a->command;
+      pose = advance(pose, measured, control_interval);
+    }
+  }
+}
+
+TEST(UnicycleMppi, KeepsSparseSamplingRepeatableAndReusesItsNoise)
+{
+  for (const bool reuse : {false, true}) {
+    Settings settings;
+    settings.prediction_steps = 50;
+    settings.sampling_control_points = 11;
+    settings.reduce_computation = reuse;
+    settings.random_seed = 7;
+    MppiCore first(settings), second(settings);
+    std::vector<double> previous;
+    for (int cycle = 0; cycle < 3; ++cycle) {
+      // Reset the nominal plan so only a fresh noise draw can change the sampled costs.
+      first.set_route({{}, {3.0, 0.0, 0.0}});
+      second.set_route({{}, {3.0, 0.0, 0.0}});
+      const auto a = first.solve({}, {}, {});
+      const auto b = second.solve({}, {}, {});
+      ASSERT_TRUE(a && b);
+      EXPECT_EQ(a->command.v, b->command.v);
+      EXPECT_EQ(a->command.omega, b->command.omega);
+      EXPECT_EQ(first.sample_costs(), second.sample_costs());
+      if (cycle > 0) {
+        EXPECT_EQ(first.sample_costs() == previous, reuse);
+      }
+      previous = first.sample_costs();
+    }
+  }
+}
+
+TEST(UnicycleMppi, SamplesLongerPathsAndChecksObstaclesBetweenTheControlPoints)
+{
+  Settings settings;
+  settings.max_linear_speed = 0.45;
+  settings.max_angular_speed = 1.33;
+  settings.wheel_speed_limit = 0.45;
+  settings.reference_speed = 0.30;
+  settings.velocity_weight = 30.0;
+  MppiCore short_horizon(settings);
+  settings.prediction_steps = 50;
+  settings.sampling_control_points = 11;
+  MppiCore long_horizon(settings);
+  const auto route = straight_route(4.0);
+  short_horizon.set_route(route);
+  long_horizon.set_route(route);
+  ASSERT_TRUE(short_horizon.solve({}, {}, {}));
+  ASSERT_TRUE(long_horizon.solve({}, {}, {}));
+  const auto farthest = [](const MppiCore & controller) {
+      double reach = 0.0;
+      for (const auto & state : controller.sampled_states()) {
+        reach = std::max(reach, distance({}, state));
+      }
+      return reach;
+    };
+  EXPECT_GT(farthest(long_horizon), 1.5 * farthest(short_horizon));
+
+  // A thin wall beyond the old horizon catches intermediate rollout steps even though
+  // only eleven noise values were drawn. The optimal plan must stay on this side.
+  const Costmap wall = [](const Pose & pose) {
+      return MapCost{pose.x >= 0.85 && pose.x <= 0.95 ?
+          std::numeric_limits<double>::infinity() : 0.0, {}};
+    };
+  ASSERT_TRUE(long_horizon.solve({}, {}, wall));
+  bool rejected = false;
+  const auto & states = long_horizon.sampled_states();
+  const auto & costs = long_horizon.sample_costs();
+  for (int sample = 0; sample < settings.samples; ++sample) {
+    const auto first = states.begin() + sample * settings.prediction_steps;
+    const bool hits = std::any_of(first, first + settings.prediction_steps,
+        [](const Pose & state) {return state.x >= 0.85 && state.x <= 0.95;});
+    EXPECT_EQ(!std::isfinite(costs[sample]), hits);
+    rejected = rejected || hits;
+  }
+  EXPECT_TRUE(rejected);
+  for (const auto & state : long_horizon.optimal_trajectory()) {
+    EXPECT_LT(state.x, 0.85);
+  }
+}
+
+TEST(UnicycleMppi, FollowsACornerWithALongSplineHorizonAndWheelLimits)
+{
+  Settings settings;
+  settings.prediction_steps = 50;
+  settings.sampling_control_points = 11;
+  settings.max_linear_speed = 0.45;
+  settings.max_angular_speed = 1.33;
+  settings.wheel_speed_limit = 0.45;
+  settings.reference_speed = 0.30;
+  settings.velocity_weight = 30.0;
+  settings.sigma[1] = 0.15;
+  MppiCore controller(settings);
+  const std::vector<Pose> route{{}, {1.0, 0.0, 0.0}, {1.0, 1.0, pi / 2.0}};
+  controller.set_route(route);
+  Pose pose;
+  double worst = 0.0;
+  EXPECT_TRUE(drive(controller, pose, 25.0, {}, [&](const Pose & at, const VOmega & command) {
+      worst = std::max(worst, route_error(route, at));
+      const double turn = 0.5 * settings.track_width * command.omega;
+      for (const double wheel : {command.v - turn, command.v + turn}) {
+        EXPECT_LE(std::abs(wheel), settings.wheel_speed_limit + 1e-12);
+        EXPECT_TRUE(wheel == 0.0 || std::abs(wheel) >= settings.wheel_speed_floor - 1e-12);
+      }
+    }));
+  EXPECT_LT(worst, 0.15);
+  EXPECT_LE(distance(pose, route.back()), settings.xy_goal_tolerance);
+  EXPECT_LE(std::abs(wrap(pose.yaw - route.back().yaw)), settings.yaw_goal_tolerance);
+}
+
+TEST(UnicycleMppi, FollowsALongSplineHorizonWithDelayedWheelsAndLocalization)
+{
+  // Use the same slow drive and speeds as the actuator-response regressions, with
+  // the longer horizon and correlated steering noise used by recorded-route navigation.
+  Settings settings;
+  settings.prediction_steps = 50;
+  settings.sampling_control_points = 11;
+  settings.sigma[1] = 0.15;
+  settings.actuator_dead_time = SlowDrive::transport;
+  settings.actuator_time_constant = SlowDrive::lag;
+  settings.wheel_accel_limit = settings.wheel_decel_limit = SlowDrive::host_accel;
+  for (const std::uint32_t seed : {0u, 1u, 2u}) {
+    settings.random_seed = seed;
+    const auto steady = follow_straight_route(settings, SlowDrive::host_accel, true);
+    ASSERT_TRUE(steady.completed);
+    EXPECT_LT(steady.heading_rms, 0.04);
+    EXPECT_LT(steady.yaw_rate_rms, 0.10);
+    EXPECT_EQ(steady.stops, 0);
+  }
+}
+
 TEST(UnicycleMppi, FollowsACurvedRouteAndTurnsToTheGoalYaw)
 {
   const Settings settings;
@@ -563,6 +760,11 @@ TEST(UnicycleMppi, RejectsInvalidSettingsAndAnEmptyOrBlockedRoute)
   invalid = Settings{};
   invalid.command_timeout = 0.0;
   EXPECT_THROW(MppiCore{invalid}, std::invalid_argument);
+  for (const int points : {-1, 1, Settings{}.prediction_steps + 1}) {
+    invalid = Settings{};
+    invalid.sampling_control_points = points;
+    EXPECT_THROW(MppiCore{invalid}, std::invalid_argument);
+  }
 
   MppiCore controller(Settings{});
   EXPECT_FALSE(controller.solve({}, {}, {}));

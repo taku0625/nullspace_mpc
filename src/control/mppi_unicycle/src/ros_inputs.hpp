@@ -25,6 +25,8 @@ inline Settings declare_settings(rclcpp::Node & node)
   settings.samples = node.declare_parameter("samples", settings.samples);
   settings.prediction_steps = node.declare_parameter("prediction_steps", settings.prediction_steps);
   settings.prediction_step = node.declare_parameter("prediction_step", settings.prediction_step);
+  settings.sampling_control_points = node.declare_parameter(
+    "sampling_control_points", settings.sampling_control_points);
   settings.exploration = node.declare_parameter("exploration", settings.exploration);
   settings.lambda = node.declare_parameter("lambda", settings.lambda);
   settings.alpha = node.declare_parameter("alpha", settings.alpha);
