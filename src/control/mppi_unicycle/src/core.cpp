@@ -340,8 +340,13 @@ bool MppiCore::set_wheel_speed_limits(double minimum, double maximum)
   return true;
 }
 
-void MppiCore::set_route(std::vector<Pose> route, std::vector<RouteInterval> no_detour_zones)
+void MppiCore::set_route(
+  std::vector<Pose> route, std::vector<RouteInterval> no_detour_zones,
+  std::vector<Polygon> no_drive_zones)
 {
+  // Validate before replacing the current goal or its constraints.
+  auto areas = no_drive_;
+  areas.set(std::move(no_drive_zones));
   if (!std::all_of(route.begin(), route.end(), finite)) {
     throw std::invalid_argument("The route contains a non-finite pose");
   }
@@ -379,6 +384,7 @@ void MppiCore::set_route(std::vector<Pose> route, std::vector<RouteInterval> no_
       no_detour_zones_.push_back(zone);
     }
   }
+  no_drive_ = std::move(areas);
   route_ = std::move(points);
   arc_ = std::move(arcs);
   progress_ = 0.0;
@@ -386,6 +392,46 @@ void MppiCore::set_route(std::vector<Pose> route, std::vector<RouteInterval> no_
   margin_floor_ = 0.0;
   margin_free_solves_ = 0;
   reset();
+}
+
+void MppiCore::set_no_drive_footprint(std::vector<double> offsets, double radius)
+{
+  no_drive_.set_footprint(std::move(offsets), radius);
+  clear_detour();
+  reset();
+}
+
+bool MppiCore::no_drive_collision(const Pose & pose) const
+{
+  return no_drive_.collides(pose.x, pose.y, pose.yaw);
+}
+
+bool MppiCore::no_drive_crossing(const Pose & from, const Pose & to) const
+{
+  return no_drive_.crosses(from.x, from.y, from.yaw, to.x, to.y, to.yaw);
+}
+
+bool MppiCore::no_drive_motion(const Pose & from, const Pose & to, double turn) const
+{
+  if (no_drive_.empty()) {
+    return false;
+  }
+  // An unusually long prediction step must not hide whole turns when its yaw is wrapped.
+  // Reject those candidates; ordinary short steps use the continuous swept footprint.
+  return !std::isfinite(turn) || std::abs(turn) > pi || no_drive_crossing(from, to);
+}
+
+bool MppiCore::no_drive_detour_edge(const Pose & from, const Pose & to) const
+{
+  // A lattice step may need turns in place at both ends. Check those and the travel with
+  // the body facing the step, as well as its route-aligned swept footprint.
+  if (distance(from, to) < 1e-8) {
+    return no_drive_crossing(from, to);
+  }
+  const double heading = std::atan2(to.y - from.y, to.x - from.x);
+  const Pose depart{from.x, from.y, heading}, arrive{to.x, to.y, heading};
+  return no_drive_crossing(from, to) || no_drive_crossing(from, depart) ||
+         no_drive_crossing(depart, arrive) || no_drive_crossing(arrive, to);
 }
 
 Pose MppiCore::pose_at(double arc) const
@@ -587,7 +633,9 @@ void MppiCore::plan_detour(
   const Pose & pose, double progress, const Costmap & costmap, bool within_margin)
 {
   detour_expansions_ = 0;
-  if (!costmap || settings_.detour_range <= 0.0 || settings_.detour_max_offset <= 0.0) {
+  if ((!costmap && no_drive_.empty()) || settings_.detour_range <= 0.0 ||
+    settings_.detour_max_offset <= 0.0)
+  {
     clear_detour();
     return;
   }
@@ -622,8 +670,10 @@ void MppiCore::plan_detour(
   for (std::size_t i = 0; i < count; ++i) {
     centers[i] = detour_pose(first + static_cast<long>(i), 0);
     // The cells of a margin count by their depth here, above every cost outside of a margin.
-    const auto map = costmap(centers[i]);
-    on_route[i] = map.margin > 0.0 ? 1.0 + map.margin : map.collision;
+    const auto map = costmap ? costmap(centers[i]) : MapCost{};
+    on_route[i] = no_drive_collision(centers[i]) ||
+      (i > 0 && no_drive_detour_edge(centers[i - 1], centers[i])) ? no_path :
+      map.margin > 0.0 ? 1.0 + map.margin : map.collision;
   }
   // Cost that falls along the route from the robot on, down to zero, comes from an obstacle
   // behind or beside the robot. The robot leaves it by driving on, so it is nothing to go
@@ -670,9 +720,10 @@ void MppiCore::plan_detour(
   for (long index = 0; index < static_cast<long>(collision.size()); ++index) {
     const auto & center = centers[index / width];
     const double offset = (index % width - widest) * detour_step;
-    collision[index] = costmap(
-      {center.x - offset * std::sin(center.yaw), center.y + offset * std::cos(center.yaw),
-        center.yaw}).collision;
+    const Pose state{center.x - offset * std::sin(center.yaw),
+      center.y + offset * std::cos(center.yaw), center.yaw};
+    collision[index] = no_drive_collision(state) ? no_path :
+      costmap ? costmap(state).collision : 0.0;
   }
   // The offset that the detour of the last solve had at each sample, where it had one.
   std::vector<int> kept(lattice_last - first + 1, no_offset);
@@ -688,7 +739,8 @@ void MppiCore::plan_detour(
     const auto i = static_cast<std::size_t>(sample - first);
     for (int k = -widest; k <= widest; ++k) {
       // Behind the examined range nothing is known yet, and the nodes count as free.
-      double cost = i < count ? std::max(collision[i * width + k + widest], 0.0) : 0.0;
+      double cost = i < count ? std::max(collision[i * width + k + widest], 0.0) :
+        no_drive_collision(detour_pose(sample, k)) ? no_path : 0.0;
       if (i < left_behind && cost < 1.0) {
         cost = 0.0;
       }
@@ -705,6 +757,32 @@ void MppiCore::plan_detour(
     }
   }
 
+  // Static polygons are known even beyond the local obstacle map. Block every crossed
+  // lattice edge, including sideways steps, so a thin area between free nodes cannot be
+  // skipped by the search. D* Lite repairs only sources whose edge state changed.
+  if (!no_drive_.empty()) {
+    for (long sample = first; sample <= lattice_last; ++sample) {
+      const int column = static_cast<int>(sample - lattice_first_);
+      for (int k = -widest; k <= widest; ++k) {
+        const auto from = detour_pose(sample, k);
+        for (int dc = 0; dc <= 1; ++dc) {
+          if (sample + dc > lattice_last) {
+            continue;
+          }
+          for (int dk = -1; dk <= 1; ++dk) {
+            if ((dc == 0 && dk == 0) || k + dk < -widest || k + dk > widest) {
+              continue;
+            }
+            const auto to = detour_pose(sample + dc, k + dk);
+            detour_search_.set_edge_blocked(
+              column, k + widest, column + dc, k + dk + widest,
+              no_drive_detour_edge(from, to));
+          }
+        }
+      }
+    }
+  }
+
   // The way starts at the node beside the robot. The search does not ask for the weight of
   // that node: the robot is there. Every other node of the way is one that may be entered,
   // so the way never continues behind a wall the robot is passing. Where every way is
@@ -712,6 +790,10 @@ void MppiCore::plan_detour(
   const double beside = -(pose.x - centers[0].x) * std::sin(centers[0].yaw) +
     (pose.y - centers[0].y) * std::cos(centers[0].yaw);
   const int here = std::clamp(static_cast<int>(std::lround(beside / detour_step)), -widest, widest);
+  if (no_drive_detour_edge(pose, detour_pose(first, here))) {
+    clear_detour();
+    return;
+  }
   detour_search_.plan(static_cast<int>(first - lattice_first_), here + widest);
   detour_expansions_ = detour_search_.expansions();
   std::vector<DetourNode> nodes;
@@ -903,7 +985,10 @@ std::optional<MppiCore::Start> MppiCore::predict(const Pose & pose, const Timing
     const double dt = until - time;
     const VOmega motion = modelled ? drive(start.wheels, command, dt) : command;
     if (time >= begin) {
+      const auto before = start.pose;
       start.pose = advance_midway(start.pose, motion, dt);
+      start.no_drive_collision = start.no_drive_collision ||
+        no_drive_motion(before, start.pose, motion.omega * dt);
     }
     time = until;
     while (next < sent_.size() && arrival(next) <= time) {
@@ -1002,7 +1087,8 @@ double MppiCore::rollout(
   Wheels wheels = start.wheels;
   VOmega previous = last_command_;
   Clearance clearance(margin_limit(), start.cost.margin);
-  double cost = !std::isfinite(start.cost.collision) && !(start.cost.margin > 0.0) ? no_path : 0.0;
+  double cost = start.no_drive_collision || no_drive_collision(start.pose) ||
+    (!std::isfinite(start.cost.collision) && !(start.cost.margin > 0.0)) ? no_path : 0.0;
   const double half_track = 0.5 * settings_.track_width;
   const double stopped = 0.5 * wheel_min_speed_;
   const auto reverses = [stopped](double speed, double target) {
@@ -1020,17 +1106,23 @@ double MppiCore::rollout(
       // Reversing wheels must decelerate first. This applies to every sampled trajectory.
       input = {};
     }
+    const auto before = state;
     double forward_speed = input.v;
+    double applied_omega = input.omega;
     if (start.wheels_modelled) {
       const auto motion = drive(wheels, input, settings_.prediction_step);
       state = advance_midway(state, motion, settings_.prediction_step);
       forward_speed = motion.v;
+      applied_omega = motion.omega;
     } else {
       state = advance(state, input, settings_.prediction_step);
       const double applied_turn = half_track * input.omega;
       wheels.speed = {input.v - applied_turn, input.v + applied_turn};
     }
     states[step] = state;
+    if (no_drive_motion(before, state, applied_omega * settings_.prediction_step)) {
+      cost = no_path;
+    }
     const auto map = costmap ? costmap(state) : MapCost{};
     const auto nearest = match(state, tracking.window);
     const auto next = no_detour_zones_.empty() ? RouteMatch{} :
@@ -1097,17 +1189,17 @@ std::optional<Solution> MppiCore::optimize(
   {
     return std::nullopt;
   }
+  if (no_drive_collision(pose)) {
+    clear_detour();
+    reset();
+    return std::nullopt;
+  }
   update_progress(pose);
   const MapCost here = costmap ? costmap(pose) : MapCost{};
   update_margin(here);
   const auto & goal = route_.back();
   const bool rotate_only = arc_.back() - progress_ <= 2.0 * settings_.xy_goal_tolerance &&
     distance(pose, goal) <= settings_.xy_goal_tolerance;
-  if (rotate_only && std::abs(wrap(goal.yaw - pose.yaw)) <= settings_.yaw_goal_tolerance) {
-    clear_detour();
-    reset();
-    return Solution{{}, true};
-  }
   // Start rollouts where the next command will reach the wheels.
   Start start{pose, {}, false, here};
   double progress = progress_;
@@ -1126,6 +1218,21 @@ std::optional<Solution> MppiCore::optimize(
     if (!std::isfinite(here.collision) && !(here.margin > 0.0)) {
       start.cost = here;
     }
+  }
+  if (start.no_drive_collision || no_drive_collision(start.pose)) {
+    optimal_.assign(1, start.pose);
+    clear_detour();
+    reset();
+    calculation_time_ms_ = std::chrono::duration<double, std::milli>(
+      std::chrono::steady_clock::now() - started).count();
+    return std::nullopt;
+  }
+  // Goal completion still uses the measured pose, after checking the movement that queued
+  // commands will make before a new stop can reach the wheels.
+  if (rotate_only && std::abs(wrap(goal.yaw - pose.yaw)) <= settings_.yaw_goal_tolerance) {
+    clear_detour();
+    reset();
+    return Solution{{}, true};
   }
   plan_detour(start.pose, progress, costmap, here.margin > 0.0 || start.cost.margin > 0.0);
   const auto tracking = track(rotate_only, start.pose, progress);

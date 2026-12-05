@@ -148,6 +148,29 @@ robot begins outside that range, it can turn in place or move closer to the rout
 controller keeps evaluating rollouts as obstacles enter or leave the zone. D* Lite does
 not generate detours within a zone, and a preceding detour rejoins the route before it.
 
+### No-drive areas
+
+A `FollowPath` goal can also carry `geometry_msgs/Polygon[] no_drive_zones`. Vertices
+are map coordinates in the path frame; the final vertex joins the first implicitly.
+Each polygon needs at least three finite, distinct neighboring vertices, nonzero area,
+and no self intersections. Invalid polygons reject the goal. Concave polygons and either
+winding are supported.
+
+The polygon interior and boundary are hard constraints, independently of obstacle costmaps.
+`no_drive_offsets` (by default `collision_offsets`) and `no_drive_radius` (0.4 m by default)
+define circles covering the body. Set these to the body dimensions even when obstacle avoidance
+is disabled. Every rollout checks the swept circles between prediction poses, including
+rotation, and the replay of commands during actuator and pose latency is checked too. A
+thin polygon between prediction poses cannot be crossed. The weighted and filtered MPPI
+solution is checked again; only feasible controls can be selected.
+
+D* Lite blocks both forbidden nodes and crossed edges, including sideways steps and the
+connection from the current pose. It checks turn clearance at the ends of each edge and
+can detour around a filled polygon without an obstacle costmap. No-detour intervals still
+apply. If the robot already overlaps a forbidden area, or every sampled trajectory enters
+one, the command is a stop and the next control cycle tries again. Polygons apply to each
+goal independently, so callers must pass them again for approach and subsequent route sections.
+
 ## Actuator response
 
 By default the rollouts start at the latest pose and move the robot at the input speeds. A

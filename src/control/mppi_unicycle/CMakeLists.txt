@@ -21,10 +21,10 @@ find_package(visualization_msgs REQUIRED)
 rosidl_generate_interfaces(${PROJECT_NAME}
   "msg/RouteInterval.msg"
   "action/FollowPath.action"
-  DEPENDENCIES nav_msgs
+  DEPENDENCIES nav_msgs geometry_msgs
 )
 
-add_library(mppi_unicycle_core STATIC src/core.cpp src/d_star_lite.cpp)
+add_library(mppi_unicycle_core STATIC src/core.cpp src/d_star_lite.cpp src/no_drive.cpp)
 target_compile_features(mppi_unicycle_core PUBLIC cxx_std_17)
 target_include_directories(mppi_unicycle_core PUBLIC include)
 target_link_libraries(mppi_unicycle_core PRIVATE OpenMP::OpenMP_CXX)
@@ -40,6 +40,8 @@ install(TARGETS follow_path_node DESTINATION lib/${PROJECT_NAME})
 
 if(BUILD_TESTING)
   find_package(ament_cmake_gtest REQUIRED)
+  ament_add_gtest(test_no_drive test/test_no_drive.cpp)
+  target_link_libraries(test_no_drive mppi_unicycle_core)
   ament_add_gtest(test_core test/test_core.cpp)
   target_link_libraries(test_core mppi_unicycle_core)
   ament_add_gtest(test_d_star_lite test/test_d_star_lite.cpp)

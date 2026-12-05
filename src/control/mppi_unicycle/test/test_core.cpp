@@ -1437,5 +1437,123 @@ TEST(UnicycleMppi, FollowsAnEscThatLimitsOnlyTheAcceleration)
   EXPECT_LT(3.0 * steady.heading_rms, weaving.heading_rms);
   EXPECT_EQ(steady.stops, 0);
 }
+
+TEST(UnicycleMppi, TreatsFilledNoDriveAreasAsHardConstraintsWithoutACostmap)
+{
+  Settings settings;
+  settings.samples = 64;
+  settings.detour_max_offset = 0.0;
+  settings.prediction_steps = 2;
+  settings.prediction_step = 1.0;
+  settings.use_sg_filter = false;
+  settings.max_angular_speed = 1.0;
+  settings.sigma = {0.03, 0.01};
+  const Polygon thin{{0.05, -2.0}, {0.051, -2.0}, {0.051, 2.0}, {0.05, 2.0}};
+  MppiCore controller(settings);
+  controller.set_route(straight_route(2.0), {}, {thin});
+  const auto result = controller.solve({}, {}, {});
+  ASSERT_TRUE(result);
+  EXPECT_DOUBLE_EQ(result->command.v, 0.0);
+  EXPECT_GT(std::count_if(controller.sample_costs().begin(), controller.sample_costs().end(),
+    [](double cost) {return !std::isfinite(cost);}), 0);
+  // Even when both sampled endpoints lie outside, crossing the narrow polygon is forbidden.
+  const auto & states = controller.sampled_states();
+  bool beyond = false;
+  for (std::size_t i = 0; i < states.size(); ++i) {
+    if (states[i].x > 0.051) {
+      beyond = true;
+      EXPECT_FALSE(std::isfinite(controller.sample_costs()[i / settings.prediction_steps]));
+    }
+  }
+  EXPECT_TRUE(beyond);
+}
+
+TEST(UnicycleMppi, ForbidsTheWholeFootprintAndDoesNotCompleteAGoalInsideAnArea)
+{
+  MppiCore controller(Settings{});
+  controller.set_no_drive_footprint({0.2}, 0.15);
+  const Polygon ahead{{0.34, -0.1}, {0.4, -0.1}, {0.4, 0.1}, {0.34, 0.1}};
+  controller.set_route({{}}, {}, {ahead});
+  EXPECT_FALSE(controller.solve({}, {}, {}));
+  controller.set_route({{}});
+  const auto clear = controller.solve({}, {}, {});
+  ASSERT_TRUE(clear);
+  EXPECT_TRUE(clear->goal_reached);
+}
+
+TEST(UnicycleMppi, RejectsALatencyPredictionThatCrossesAndLeavesANoDriveArea)
+{
+  Settings settings;
+  settings.samples = 64;
+  settings.actuator_dead_time = 0.5;
+  settings.command_timeout = 2.0;
+  MppiCore controller(settings);
+  const Polygon thin{{0.04, -1.0}, {0.041, -1.0}, {0.041, 1.0}, {0.04, 1.0}};
+  controller.set_route(straight_route(2.0), {}, {thin});
+  controller.command_sent({0.2, 0.0}, 0.0);
+  EXPECT_FALSE(controller.solve({}, {0.2, 0.0}, {}, Timing{0.5, 0.5}));
+  ASSERT_EQ(controller.optimal_trajectory().size(), 1u);
+  EXPECT_GT(controller.optimal_trajectory().front().x, 0.041);
+}
+
+TEST(UnicycleMppi, ChecksQueuedMovementBeforeCompletingAGoal)
+{
+  Settings settings;
+  settings.actuator_dead_time = 0.5;
+  settings.command_timeout = 2.0;
+  MppiCore controller(settings);
+  const Polygon thin{{0.04, -1.0}, {0.041, -1.0}, {0.041, 1.0}, {0.04, 1.0}};
+  controller.set_route({{}}, {}, {thin});
+  controller.command_sent({0.2, 0.0}, 0.0);
+  EXPECT_FALSE(controller.solve({}, {0.2, 0.0}, {}, Timing{0.5, 0.5}));
+  ASSERT_EQ(controller.optimal_trajectory().size(), 1u);
+  EXPECT_GT(controller.optimal_trajectory().front().x, 0.041);
+}
+
+TEST(UnicycleMppi, DetoursAroundAFilledPolygonAndChecksEveryDStarEdge)
+{
+  Settings settings;
+  settings.samples = 128;
+  settings.random_seed = 3;
+  MppiCore controller(settings);
+  controller.set_no_drive_footprint({0.0}, 0.1);
+  const Polygon thin{{0.747, -0.22}, {0.748, -0.22}, {0.748, 0.22}, {0.747, 0.22}};
+  controller.set_route(straight_route(2.0), {}, {thin});
+  const auto first = controller.solve({}, {}, {});
+  ASSERT_TRUE(first);
+  ASSERT_GT(controller.detour().size(), 2u);
+  NoDriveAreas areas;
+  areas.set({thin});
+  areas.set_footprint({0.0}, 0.1);
+  double widest = 0.0;
+  const auto & detour = controller.detour();
+  for (std::size_t i = 1; i < detour.size(); ++i) {
+    const auto & a = detour[i - 1];
+    const auto & b = detour[i];
+    EXPECT_FALSE(areas.crosses(a.x, a.y, a.yaw, b.x, b.y, b.yaw));
+    widest = std::max(widest, std::abs(b.y));
+  }
+  EXPECT_GT(widest, 0.32);
+  Pose pose;
+  EXPECT_TRUE(drive(controller, pose, 55.0, {}, [&](const Pose & at, const VOmega & command) {
+      const auto next = advance(at, command, control_interval);
+      EXPECT_FALSE(areas.crosses(at.x, at.y, at.yaw, next.x, next.y, next.yaw));
+    }));
+}
+
+TEST(UnicycleMppi, NoDetourIntervalsStillWaitForForbiddenAreasAndNewGoalsClearThem)
+{
+  MppiCore controller(Settings{});
+  const Polygon wall{{0.3, -1.0}, {0.31, -1.0}, {0.31, 1.0}, {0.3, 1.0}};
+  controller.set_route(straight_route(1.6), {{0.0, 1.5}}, {wall});
+  EXPECT_TRUE(controller.solve({}, {}, {}));
+  EXPECT_TRUE(controller.detour().empty());
+  EXPECT_TRUE(controller.has_no_drive_zones());
+  controller.set_route(straight_route(1.5));
+  EXPECT_FALSE(controller.has_no_drive_zones());
+  EXPECT_THROW(controller.set_route(straight_route(1.5), {}, {{{0.0, 0.0}, {1.0, 0.0}}}),
+    std::invalid_argument);
+  EXPECT_FALSE(controller.has_no_drive_zones());
+}
 }  // namespace
 }  // namespace mppi_unicycle

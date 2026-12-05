@@ -60,6 +60,9 @@ Expected expected(const DStarLite & search, int end_row, const DStarLite::Node &
       if (to.column >= columns || to.row < 0 || to.row >= rows) {
         continue;
       }
+      if (search.edge_blocked(from.column, from.row, to.column, to.row)) {
+        continue;
+      }
       const double next = reached + step_length(from, to) * search.weight(to.column, to.row);
       if (next < cost[to.column * rows + to.row]) {
         cost[to.column * rows + to.row] = next;
@@ -101,6 +104,8 @@ double way_cost(const DStarLite & search, const DStarLite::Node & start)
     const double weight = search.weight(way[i].column, way[i].row);
     EXPECT_TRUE(std::isfinite(length));
     EXPECT_TRUE(std::isfinite(weight));
+    EXPECT_FALSE(search.edge_blocked(
+        way[i - 1].column, way[i - 1].row, way[i].column, way[i].row));
     cost += length * weight;
   }
   return cost;
@@ -361,6 +366,98 @@ TEST(DStarLite, StartsAnewFromAnEarlierColumnAndOnANewLattice)
   EXPECT_FALSE(search.plan(0, 0));
 }
 
+TEST(DStarLite, RepairsBlockedEdgesBetweenFreeNodes)
+{
+  DStarLite search(ahead, diagonal, sideways);
+  search.reset(10, 7, 3);
+  ASSERT_TRUE(search.plan(0, 3));
+  EXPECT_NEAR(search.cost(), 9 * ahead, 1e-9);
+
+  // A thin wall lies between columns 3 and 4. No node lies inside it, but all the
+  // edges through it are blocked except those above row 5.
+  for (int row = 0; row < 7; ++row) {
+    for (int offset = -1; offset <= 1; ++offset) {
+      const int to = row + offset;
+      if (to >= 0 && to < 7) {
+        search.set_edge_blocked(3, row, 4, to, row < 6 || to < 6);
+      }
+    }
+  }
+  ASSERT_TRUE(search.plan(0, 3));
+  EXPECT_TRUE(search.arrives());
+  expect_cheapest_way(search, 3, {0, 3});
+  EXPECT_GT(search.cost(), 9 * ahead);
+  for (std::size_t i = 1; i < search.way().size(); ++i) {
+    if (search.way()[i - 1].column == 3 && search.way()[i].column == 4) {
+      EXPECT_EQ(search.way()[i - 1].row, 6);
+      EXPECT_EQ(search.way()[i].row, 6);
+    }
+  }
+
+  // Closing the remaining edge leaves the longest safe partial path before the wall.
+  search.set_edge_blocked(3, 6, 4, 6, true);
+  ASSERT_TRUE(search.plan(1, 3));
+  EXPECT_FALSE(search.arrives());
+  EXPECT_EQ(search.way().back().column, 3);
+  expect_cheapest_way(search, 3, {1, 3});
+
+  // Opening an edge repairs that same search, including when the start moves.
+  search.set_edge_blocked(3, 3, 4, 3, false);
+  ASSERT_TRUE(search.plan(2, 3));
+  EXPECT_TRUE(search.arrives());
+  EXPECT_NEAR(search.cost(), 7 * ahead, 1e-9);
+  expect_cheapest_way(search, 3, {2, 3});
+  ASSERT_TRUE(search.plan(2, 3));
+  EXPECT_EQ(search.expansions(), 0u);
+}
+
+TEST(DStarLite, SidewaysEdgesAreDirectedAndResetWithTheLattice)
+{
+  DStarLite search(ahead, diagonal, sideways);
+  search.reset(1, 4, 3);
+  search.set_edge_blocked(0, 1, 0, 2, true);
+  EXPECT_TRUE(search.edge_blocked(0, 1, 0, 2));
+  EXPECT_FALSE(search.edge_blocked(0, 2, 0, 1));
+  ASSERT_TRUE(search.plan(0, 0));
+  EXPECT_FALSE(search.arrives());
+  EXPECT_EQ(search.way().back().row, 0);
+  expect_cheapest_way(search, 3, {0, 0});
+  search.set_edge_blocked(0, 1, 0, 2, false);
+  ASSERT_TRUE(search.plan(0, 0));
+  EXPECT_TRUE(search.arrives());
+  EXPECT_NEAR(search.cost(), 3 * sideways, 1e-9);
+  expect_cheapest_way(search, 3, {0, 0});
+
+  search.set_edge_blocked(0, 1, 0, 2, true);
+  search.reset(1, 4, 3);
+  EXPECT_FALSE(search.edge_blocked(0, 1, 0, 2));
+  ASSERT_TRUE(search.plan(0, 0));
+  EXPECT_TRUE(search.arrives());
+}
+
+TEST(DStarLite, RepairsRandomEdgeChanges)
+{
+  std::mt19937 random(11);
+  DStarLite search(ahead, diagonal, sideways);
+  const int columns = 24, rows = 11, end = 5;
+  search.reset(columns, rows, end);
+  for (int round = 0; round < 100; ++round) {
+    SCOPED_TRACE(round);
+    for (int change = 0; change < 20; ++change) {
+      const int from_column = random() % columns, from_row = random() % rows;
+      const int offset = random() % 5;
+      const int to_column = from_column + (offset < 3 ? 1 : 0);
+      const int to_row = from_row + (offset == 0 ? 0 : offset % 2 == 1 ? 1 : -1);
+      if (to_column < columns && to_row >= 0 && to_row < rows) {
+        search.set_edge_blocked(from_column, from_row, to_column, to_row, random() % 2 == 0);
+      }
+    }
+    const DStarLite::Node start{round / 10, static_cast<int>(random() % rows)};
+    ASSERT_TRUE(search.plan(start.column, start.row));
+    expect_cheapest_way(search, end, start);
+  }
+}
+
 TEST(DStarLite, RejectsStepsAndWeightsItCannotSearchWith)
 {
   EXPECT_THROW(DStarLite(0.0, 0.1, 0.1), std::invalid_argument);
@@ -376,5 +473,9 @@ TEST(DStarLite, RejectsStepsAndWeightsItCannotSearchWith)
   EXPECT_THROW(
     search.set_weight(0, 0, std::numeric_limits<double>::quiet_NaN()), std::invalid_argument);
   EXPECT_THROW(search.weight(0, 3), std::out_of_range);
+  EXPECT_THROW(search.set_edge_blocked(0, 0, 3, 0, true), std::out_of_range);
+  EXPECT_THROW(search.set_edge_blocked(1, 0, 0, 0, true), std::invalid_argument);
+  EXPECT_THROW(search.set_edge_blocked(0, 0, 0, 0, true), std::invalid_argument);
+  EXPECT_THROW(search.edge_blocked(0, 0, 2, 1), std::invalid_argument);
 }
 }  // namespace mppi_unicycle

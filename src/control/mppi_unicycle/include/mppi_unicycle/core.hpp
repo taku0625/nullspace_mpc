@@ -1,6 +1,7 @@
 #pragma once
 
 #include "mppi_unicycle/d_star_lite.hpp"
+#include "mppi_unicycle/no_drive.hpp"
 
 #include <array>
 #include <cstddef>
@@ -122,7 +123,12 @@ public:
   explicit MppiCore(Settings settings);
 
   bool set_wheel_speed_limits(double minimum, double maximum);
-  void set_route(std::vector<Pose> route, std::vector<RouteInterval> no_detour_zones = {});
+  void set_route(
+    std::vector<Pose> route, std::vector<RouteInterval> no_detour_zones = {},
+    std::vector<Polygon> no_drive_zones = {});
+  // Circles that cover the body; their centers lie at these distances on its forward axis.
+  void set_no_drive_footprint(std::vector<double> offsets, double radius);
+  bool has_no_drive_zones() const {return !no_drive_.empty();}
   // Records a command sent to the chassis, zero commands included. Times must not decrease.
   void command_sent(const VOmega & command, double time);
   // Plans from the pose as if the wheels followed a command at once.
@@ -193,6 +199,7 @@ private:
     Wheels wheels;
     bool wheels_modelled{};  // The rollouts move the wheels through the actuator response.
     MapCost cost;
+    bool no_drive_collision{};
   };
 
   struct SentCommand
@@ -201,6 +208,10 @@ private:
     VOmega command;
   };
 
+  bool no_drive_collision(const Pose & pose) const;
+  bool no_drive_crossing(const Pose & from, const Pose & to) const;
+  bool no_drive_motion(const Pose & from, const Pose & to, double turn) const;
+  bool no_drive_detour_edge(const Pose & from, const Pose & to) const;
   Pose pose_at(double arc) const;
   void plan_detour(const Pose & pose, double progress, const Costmap & costmap, bool within_margin);
   void follow_detour(std::vector<DetourNode> nodes);
@@ -239,6 +250,7 @@ private:
   std::vector<Pose> route_;
   std::vector<double> arc_;
   std::vector<RouteInterval> no_detour_zones_;  // Sorted and merged.
+  NoDriveAreas no_drive_;
   double progress_{};
   std::vector<DetourNode> detour_nodes_;
   std::vector<Pose> detour_;

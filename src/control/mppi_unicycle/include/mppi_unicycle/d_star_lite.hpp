@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <cstddef>
 #include <limits>
 #include <vector>
@@ -47,6 +48,10 @@ public:
   // Sets the cost per length of entering a node: 1 or more, or blocked.
   void set_weight(int column, int row, double weight);
   double weight(int column, int row) const;
+  // Blocks or opens a directed neighboring step, including a step between two free nodes.
+  // Changing an edge repairs the search on the next plan(), as changing a weight does.
+  void set_edge_blocked(int from_column, int from_row, int to_column, int to_row, bool blocked);
+  bool edge_blocked(int from_column, int from_row, int to_column, int to_row) const;
 
   // Searches the cheapest way from a node. The start may move to any node that is not in an
   // earlier column than the start before; from an earlier column the search starts anew.
@@ -91,6 +96,7 @@ private:
   };
 
   int index(int column, int row) const {return column * rows_ + row;}
+  int edge_slot(int from_column, int from_row, int to_column, int to_row) const;
   int steps_from(int node, Step * steps) const;  // Fills up to five steps, the preferred first.
   int steps_to(int node, Step * steps) const;
   double ending(int node) const;  // Cost of a way that ends at the node.
@@ -106,6 +112,7 @@ private:
   double ahead_, diagonal_, sideways_;
   int columns_{}, rows_{}, end_row_{-1};
   std::vector<double> weight_;
+  std::vector<std::array<bool, 5>> blocked_edges_;
   // Cost to arrive from a node, named as in the paper. g is the cost as it was last settled.
   // rhs is the cost one step ahead of that: the cheapest step to a node after it plus the g
   // of that node. The two agree on a node that is up to date, and the others wait in the queue.
@@ -114,6 +121,7 @@ private:
   std::vector<char> queued_;
   std::vector<Entry> queue_;  // A heap. Entries of nodes that left it or got a new key stay.
   std::vector<int> changed_;  // Nodes with a new weight since the last plan().
+  std::vector<int> changed_edges_;  // Sources with changed outgoing steps.
   double km_{};  // Sum of the estimates between the starts so far. It keeps old keys valid.
   int start_{-1}, key_start_{-1};  // The start, and the one the keys were last made for.
   bool searching_{};

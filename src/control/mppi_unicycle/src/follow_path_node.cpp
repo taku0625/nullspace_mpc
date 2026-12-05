@@ -73,6 +73,9 @@ public:
     sampled_points_(declare_parameter("sampled_trajectory_points", 5)),
     tf_(get_clock()), listener_(tf_, this, false)
   {
+    core_.set_no_drive_footprint(
+      declare_parameter("no_drive_offsets", collision_offsets_),
+      positive_parameter(*this, "no_drive_radius", 0.4));
     if (base_.empty() || base_.front() == '/') {
       throw std::invalid_argument("Set a valid base_frame");
     }
@@ -122,9 +125,20 @@ public:
           RCLCPP_WARN(get_logger(), "No-detour zones require collision_costmap_topic");
           return rclcpp_action::GoalResponse::REJECT;
         }
+        std::vector<Polygon> areas;
+        for (const auto & polygon : goal->no_drive_zones) {
+          Polygon vertices;
+          for (const auto & point : polygon.points) {
+            if (!std::isfinite(point.z)) {
+              return rclcpp_action::GoalResponse::REJECT;
+            }
+            vertices.push_back({point.x, point.y});
+          }
+          areas.push_back(std::move(vertices));
+        }
         const auto end = route->back();
         try {
-          core_.set_route(std::move(*route), std::move(zones));
+          core_.set_route(std::move(*route), std::move(zones), std::move(areas));
         } catch (const std::invalid_argument & error) {
           RCLCPP_WARN(get_logger(), "Rejected the route: %s", error.what());
           return rclcpp_action::GoalResponse::REJECT;
@@ -552,7 +566,7 @@ private:
     const auto result = core_.solve(pose, measured, evaluate_cost, Timing{observed, sent});
     // With a costmap, no feasible trajectory means that every sampled one runs into an
     // obstacle. The command of this cycle is then a stop, and the next cycle solves again.
-    const bool blocked = !result && collision_sub_;
+    const bool blocked = !result && (collision_sub_ || core_.has_no_drive_zones());
     if (!result && !blocked) {
       finish("MPPI did not find a feasible trajectory");
       return;

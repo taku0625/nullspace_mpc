@@ -1,6 +1,8 @@
 nav_msgs/Path path
 # The controller follows the recorded path through these intervals and waits for obstacles.
 RouteInterval[] no_detour_zones
+# Filled forbidden polygons in the frame of path; their boundary is forbidden too.
+geometry_msgs/Polygon[] no_drive_zones
 ---
 string message
 ---

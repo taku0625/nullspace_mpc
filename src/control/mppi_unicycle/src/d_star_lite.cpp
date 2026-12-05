@@ -44,8 +44,10 @@ void DStarLite::reset(int columns, int rows, int end_row)
   rows_ = rows;
   end_row_ = end_row;
   weight_.assign(static_cast<std::size_t>(columns) * rows, 1.0);
+  blocked_edges_.assign(weight_.size(), {});
   searching_ = false;
   changed_.clear();
+  changed_edges_.clear();
   way_.clear();
   expansions_ = 0;
 }
@@ -54,8 +56,10 @@ void DStarLite::clear()
 {
   columns_ = rows_ = 0;
   weight_.clear();
+  blocked_edges_.clear();
   searching_ = false;
   changed_.clear();
+  changed_edges_.clear();
   way_.clear();
   expansions_ = 0;
 }
@@ -83,6 +87,42 @@ double DStarLite::weight(int column, int row) const
     throw std::out_of_range("The node lies outside the lattice");
   }
   return weight_[index(column, row)];
+}
+
+int DStarLite::edge_slot(int from_column, int from_row, int to_column, int to_row) const
+{
+  if (from_column < 0 || from_column >= columns_ || from_row < 0 || from_row >= rows_ ||
+    to_column < 0 || to_column >= columns_ || to_row < 0 || to_row >= rows_)
+  {
+    throw std::out_of_range("The edge lies outside the lattice");
+  }
+  const int ahead = to_column - from_column, aside = to_row - from_row;
+  if (ahead == 1 && std::abs(aside) <= 1) {
+    return aside == 0 ? 0 : aside > 0 ? 1 : 2;
+  }
+  if (ahead == 0 && std::abs(aside) == 1) {
+    return aside > 0 ? 3 : 4;
+  }
+  throw std::invalid_argument("The edge must be a directed neighboring step");
+}
+
+void DStarLite::set_edge_blocked(
+  int from_column, int from_row, int to_column, int to_row, bool blocked)
+{
+  const int slot = edge_slot(from_column, from_row, to_column, to_row);
+  const int node = index(from_column, from_row);
+  if (blocked_edges_[node][slot] != blocked) {
+    blocked_edges_[node][slot] = blocked;
+    if (searching_) {
+      changed_edges_.push_back(node);
+    }
+  }
+}
+
+bool DStarLite::edge_blocked(int from_column, int from_row, int to_column, int to_row) const
+{
+  const int slot = edge_slot(from_column, from_row, to_column, to_row);
+  return blocked_edges_[index(from_column, from_row)][slot];
 }
 
 int DStarLite::steps_from(int node, Step * steps) const
@@ -179,6 +219,7 @@ void DStarLite::start_search()
   }
   std::make_heap(queue_.begin(), queue_.end());
   changed_.clear();
+  changed_edges_.clear();
   searching_ = true;
 }
 
@@ -197,7 +238,9 @@ void DStarLite::update(int node)
   const int count = steps_from(node, steps);
   for (int i = 0; i < count; ++i) {
     const double weight = weight_[steps[i].node];
-    if (weight < blocked) {
+    if (weight < blocked &&
+      !edge_blocked(node / rows_, node % rows_, steps[i].node / rows_, steps[i].node % rows_))
+    {
       best = std::min(best, steps[i].length * weight + g_[steps[i].node]);
     }
   }
@@ -282,7 +325,10 @@ void DStarLite::trace()
     const int options = steps_from(node, steps);
     for (int i = 0; i < options; ++i) {
       const double weight = weight_[steps[i].node];
-      if (weight < blocked && steps[i].length * weight + g_[steps[i].node] < best) {
+      if (weight < blocked &&
+        !edge_blocked(node / rows_, node % rows_, steps[i].node / rows_, steps[i].node % rows_) &&
+        steps[i].length * weight + g_[steps[i].node] < best)
+      {
         best = steps[i].length * weight + g_[steps[i].node];
         next = steps[i].node;
       }
@@ -319,7 +365,11 @@ bool DStarLite::plan(int column, int row)
         update(steps[i].node);
       }
     }
+    for (const int node : changed_edges_) {
+      update(node);
+    }
     changed_.clear();
+    changed_edges_.clear();
     if (queue_.size() > 8 * weight_.size() + 64) {
       // Too many entries that no longer count. The queue is rebuilt from the waiting nodes.
       queue_.clear();
